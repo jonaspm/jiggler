@@ -1,10 +1,16 @@
 //! Persistent configuration loading, validation, and atomic saving.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io;
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Counter combined with PID and time to avoid same-session temp-name collisions.
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Fixed file name beneath the per-user Jiggler directory.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
@@ -136,8 +142,7 @@ impl Config {
             text.push('\n');
         }
 
-        let temporary = path.with_extension("toml.tmp");
-        fs::write(&temporary, text)
+        let temporary = write_temporary_file(path, &text)
             .map_err(|error| format!("Could not write temporary settings: {error}"))?;
 
         if let Err(error) = replace_file(&temporary, path) {
@@ -147,6 +152,57 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Create an exclusive, uniquely named sibling file and sync it before replacement.
+///
+/// `create_new` prevents two interactive sessions from sharing a temp file. Every
+/// error after creation removes that file, while an existing destination remains
+/// untouched until the final atomic `MoveFileExW`.
+fn write_temporary_file(destination: &Path, text: &str) -> io::Result<PathBuf> {
+    for _ in 0..16 {
+        let temporary = temporary_path(destination);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(mut file) => {
+                let result = (|| {
+                    file.write_all(text.as_bytes())?;
+                    file.flush()?;
+                    file.sync_all()
+                })();
+                drop(file);
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(error);
+                }
+                return Ok(temporary);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not allocate a unique temporary settings file",
+    ))
+}
+
+/// Build a process/time/counter-unique temp name beside the destination.
+fn temporary_path(destination: &Path) -> PathBuf {
+    let mut name = destination
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("config.toml"))
+        .to_os_string();
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    name.push(format!(".{}.{timestamp}.{id}.tmp", std::process::id()));
+    destination.with_file_name(name)
 }
 
 /// Replace an existing destination on Windows without a delete-then-rename gap.

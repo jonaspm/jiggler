@@ -1,5 +1,6 @@
 use jiggler::config::{Config, CONFIG_FILE_NAME};
 use std::fs;
+use std::sync::{Arc, Barrier};
 use tempfile::tempdir;
 
 /// Defaults must match the approved product behavior exactly.
@@ -194,4 +195,73 @@ fn failed_save_preserves_existing_destination() {
     assert!(path.is_dir());
     assert_eq!(fs::read(&sentinel).unwrap(), b"preserve me");
     assert!(!directory.path().join("config.toml.tmp").exists());
+    assert!(fs::read_dir(directory.path()).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+}
+
+/// Saving must not touch a stale fixed-name temporary file from another run.
+#[test]
+fn save_ignores_stale_fixed_temp_file() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let stale = directory.path().join("config.toml.tmp");
+    fs::write(&stale, b"other session data").unwrap();
+
+    Config::default().save_to(&path).unwrap();
+    assert_eq!(fs::read(&stale).unwrap(), b"other session data");
+    assert_eq!(jiggler::config::load_from(&path).config, Config::default());
+    assert!(fs::read_dir(directory.path()).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        !name.ends_with(".tmp") || name == "config.toml.tmp"
+    }));
+}
+
+/// Concurrent writers never share temp files; replace contention fails cleanly.
+#[test]
+fn concurrent_saves_leave_valid_config_without_temp_files() {
+    let directory = tempdir().unwrap();
+    let path = Arc::new(directory.path().join(CONFIG_FILE_NAME));
+    let barrier = Arc::new(Barrier::new(8));
+    let configs: Vec<Config> = (0..8)
+        .map(|index| Config {
+            interval_ms: 1_000 + index * 100,
+            move_x: index as i32 + 1,
+            move_y: 8 - index as i32,
+        })
+        .collect();
+
+    let mut threads = Vec::new();
+    for config in configs.clone() {
+        let path = Arc::clone(&path);
+        let barrier = Arc::clone(&barrier);
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            config.save_to(&path)
+        }));
+    }
+    let mut successes = 0;
+    for thread in threads {
+        match thread.join().unwrap() {
+            Ok(()) => successes += 1,
+            Err(error) => assert!(
+                error.contains("Could not replace settings file"),
+                "unexpected temp-file race: {error}"
+            ),
+        }
+    }
+    assert!(
+        successes > 0,
+        "at least one atomic replacement must succeed"
+    );
+
+    let loaded = jiggler::config::load_from(&path).config;
+    assert!(configs.contains(&loaded));
+    assert!(fs::read_dir(directory.path()).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
 }

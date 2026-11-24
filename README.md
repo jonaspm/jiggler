@@ -76,7 +76,7 @@ A missing file uses defaults silently. Invalid or corrupt configuration is **not
 - Uses Windows `SendInput` with `MOUSEEVENTF_MOVE` only: no clicks, wheel, keyboard, or absolute positioning.
 - Checks that the current input desktop is named `Default` before every injection. Locked/secure desktops are skipped safely and retried on later pulses.
 - Uses a monotonic scheduler. After system sleep it emits at most one due pulse, never a catch-up burst.
-- Logs fatal, injection, tray, and configuration errors best-effort to `%LOCALAPPDATA%\Jiggler\jiggler.log`.
+- Logs fatal, injection, tray, and configuration errors best-effort to `%LOCALAPPDATA%\Jiggler\jiggler.log`. The active log is capped at 1 MiB with one `.1` backup; identical messages are coalesced for 60 seconds.
 - Uses `tray-icon`'s Windows `TaskbarCreated` handling to recover the icon after Explorer restarts.
 
 ## Limitations

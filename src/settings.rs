@@ -16,14 +16,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetDlgItemTextW,
     GetMessageW, GetWindowLongPtrW, GetWindowRect, IsChild, IsDialogMessageW, IsWindow,
-    IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW, DM_SETDEFID, EN_CHANGE,
-    ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, IDCANCEL, IDC_ARROW, IDOK, MSG, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
-    WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    IsWindowVisible, LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW, DM_SETDEFID, EN_CHANGE, ES_AUTOHSCROLL,
+    GWLP_USERDATA, HMENU, IDCANCEL, IDC_ARROW, IDOK, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_NCCREATE,
+    WM_NCDESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
+    WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const ID_INTERVAL: i32 = 100;
@@ -40,7 +39,6 @@ struct SettingsSession<'a> {
     path: &'a Path,
     diagnostics: &'a Diagnostics,
     result: Option<Config>,
-    modal_loop_started: bool,
 }
 
 /// Logical geometry and content for one standard child control.
@@ -114,7 +112,6 @@ pub(crate) fn open(
         path,
         diagnostics,
         result: None,
-        modal_loop_started: false,
     };
     let class_name = to_wide(SETTINGS_CLASS);
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -157,7 +154,6 @@ pub(crate) fn open(
     }
     unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
     unsafe { SetForegroundWindow(hwnd) };
-    session.modal_loop_started = true;
 
     run_modal_loop(hwnd)?;
     Ok(session.result)
@@ -318,7 +314,17 @@ fn scale(value: i32, dpi: i32) -> i32 {
 }
 
 /// Pump Windows messages until the dialog closes, preserving tray restart messages.
+///
+/// Cleanup runs after every loop exit, including WM_QUIT and GetMessage errors, so
+/// no live HWND can retain a pointer to the stack-owned session.
 fn run_modal_loop(hwnd: HWND) -> Result<(), String> {
+    let result = pump_messages(hwnd);
+    destroy_if_survives(hwnd);
+    result
+}
+
+/// Run the nested message pump without posting WM_QUIT when the window closes.
+fn pump_messages(hwnd: HWND) -> Result<(), String> {
     let mut message = MSG::default();
     loop {
         let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
@@ -343,6 +349,13 @@ fn run_modal_loop(hwnd: HWND) -> Result<(), String> {
         if unsafe { IsWindow(hwnd) } == 0 {
             return Ok(());
         }
+    }
+}
+
+/// Destroy a settings window that survived an abnormal modal-loop exit.
+fn destroy_if_survives(hwnd: HWND) {
+    if unsafe { IsWindow(hwnd) } != 0 {
+        unsafe { DestroyWindow(hwnd) };
     }
 }
 
@@ -393,11 +406,8 @@ unsafe extern "system" fn dialog_proc(
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_NCDESTROY => {
-            let post_quit = session_mut(hwnd).is_some_and(|session| session.modal_loop_started);
+            // Clear the borrowed pointer; the modal loop detects destruction via IsWindow.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if post_quit {
-                PostQuitMessage(0);
-            }
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -508,6 +518,110 @@ pub(crate) fn parse_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+
+    /// Create an invisible native dialog on the test thread for lifecycle checks.
+    fn create_hidden_dialog(session: &mut SettingsSession<'_>) -> HWND {
+        let class_name = to_wide(SETTINGS_CLASS);
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        register_dialog_class(instance, &class_name).unwrap();
+        let title = to_wide("Jiggler Settings Test");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                (session as *mut SettingsSession<'_>).cast(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        hwnd
+    }
+
+    /// Closing a dialog must not leave WM_QUIT queued for a later nested loop.
+    #[test]
+    fn closing_dialog_does_not_queue_quit() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let diagnostics = Diagnostics::new(&directory.path().join("jiggler.log"));
+        let mut session = SettingsSession {
+            config: Config::default(),
+            path: &path,
+            diagnostics: &diagnostics,
+            result: None,
+        };
+        let hwnd = create_hidden_dialog(&mut session);
+        unsafe { DestroyWindow(hwnd) };
+
+        let mut message = MSG::default();
+        let queued = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                &mut message,
+                std::ptr::null_mut(),
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                windows_sys::Win32::UI::WindowsAndMessaging::PM_NOREMOVE,
+            )
+        };
+        // Clean up even when the regression is present so the test runner stays alive.
+        if queued != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut message,
+                    std::ptr::null_mut(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    windows_sys::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                )
+            };
+        }
+        assert_eq!(queued, 0, "WM_NCDESTROY must not post WM_QUIT");
+    }
+
+    /// An external WM_QUIT must destroy a still-live dialog before returning.
+    #[test]
+    fn quit_message_destroys_surviving_dialog() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let diagnostics = Diagnostics::new(&directory.path().join("jiggler.log"));
+        let mut session = SettingsSession {
+            config: Config::default(),
+            path: &path,
+            diagnostics: &diagnostics,
+            result: None,
+        };
+        let hwnd = create_hidden_dialog(&mut session);
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
+
+        let result = run_modal_loop(hwnd);
+        let survived = unsafe { IsWindow(hwnd) } != 0;
+        if survived {
+            unsafe { DestroyWindow(hwnd) };
+        }
+        let mut message = MSG::default();
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                &mut message,
+                std::ptr::null_mut(),
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                windows_sys::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+            )
+        };
+        assert!(result.is_ok());
+        assert!(
+            !survived,
+            "modal loop must destroy a live HWND on every exit path"
+        );
+    }
 
     /// Valid dialog text becomes a validated configuration.
     #[test]
