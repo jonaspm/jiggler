@@ -340,6 +340,10 @@ fn pump_messages(hwnd: HWND) -> Result<(), String> {
 
         let belongs_to_dialog = message.hwnd == hwnd || unsafe { IsChild(hwnd, message.hwnd) } != 0;
         if belongs_to_dialog && unsafe { IsDialogMessageW(hwnd, &message) } != 0 {
+            // ESC/Enter can destroy the HWND synchronously inside IsDialogMessageW.
+            if unsafe { IsWindow(hwnd) } == 0 {
+                return Ok(());
+            }
             continue;
         }
         unsafe {
@@ -518,6 +522,8 @@ pub(crate) fn parse_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     /// Create an invisible native dialog on the test thread for lifecycle checks.
@@ -528,7 +534,7 @@ mod tests {
         let title = to_wide("Jiggler Settings Test");
         let hwnd = unsafe {
             CreateWindowExW(
-                0,
+                WS_EX_CONTROLPARENT,
                 class_name.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
@@ -544,6 +550,79 @@ mod tests {
         };
         assert!(!hwnd.is_null());
         hwnd
+    }
+
+    /// ESC is translated inside IsDialogMessageW; the loop must notice destruction immediately.
+    #[test]
+    fn escape_handled_by_dialog_message_exits_loop_immediately() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let diagnostics = Diagnostics::new(&directory.path().join("jiggler.log"));
+        let mut session = SettingsSession {
+            config: Config::default(),
+            path: &path,
+            diagnostics: &diagnostics,
+            result: None,
+        };
+        let hwnd = create_hidden_dialog(&mut session);
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+                    0x1b, // VK_ESCAPE
+                    1,
+                )
+            },
+            0
+        );
+
+        // Keep the RED case bounded: if the handled branch blocks, wake the queue and close.
+        let thread_id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let (done_tx, done_rx) = mpsc::channel();
+        let hwnd_value = hwnd as isize;
+        let watchdog = std::thread::spawn(move || {
+            if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        thread_id,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_APP,
+                        0,
+                        0,
+                    );
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        hwnd_value as HWND,
+                        WM_CLOSE,
+                        0,
+                        0,
+                    );
+                }
+                true
+            } else {
+                false
+            }
+        });
+
+        let result = run_modal_loop(hwnd);
+        let _ = done_tx.send(());
+        let watchdog_needed = watchdog.join().unwrap();
+        let mut message = MSG::default();
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                &mut message,
+                std::ptr::null_mut(),
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_APP,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_APP,
+                windows_sys::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+            )
+        };
+
+        assert!(result.is_ok());
+        assert!(
+            !watchdog_needed,
+            "handled ESC must return without another message"
+        );
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
     }
 
     /// Closing a dialog must not leave WM_QUIT queued for a later nested loop.
