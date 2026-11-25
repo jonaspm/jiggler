@@ -577,22 +577,15 @@ mod tests {
             0
         );
 
-        // Keep the RED case bounded: if the handled branch blocks, wake the queue and close.
+        // Keep the RED case bounded with a thread-targeted quit; never reuse a stale HWND.
         let thread_id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         let (done_tx, done_rx) = mpsc::channel();
-        let hwnd_value = hwnd as isize;
         let watchdog = std::thread::spawn(move || {
             if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                         thread_id,
-                        windows_sys::Win32::UI::WindowsAndMessaging::WM_APP,
-                        0,
-                        0,
-                    );
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        hwnd_value as HWND,
-                        WM_CLOSE,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
                         0,
                         0,
                     );
@@ -606,16 +599,6 @@ mod tests {
         let result = run_modal_loop(hwnd);
         let _ = done_tx.send(());
         let watchdog_needed = watchdog.join().unwrap();
-        let mut message = MSG::default();
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageW(
-                &mut message,
-                std::ptr::null_mut(),
-                windows_sys::Win32::UI::WindowsAndMessaging::WM_APP,
-                windows_sys::Win32::UI::WindowsAndMessaging::WM_APP,
-                windows_sys::Win32::UI::WindowsAndMessaging::PM_REMOVE,
-            )
-        };
 
         assert!(result.is_ok());
         assert!(
