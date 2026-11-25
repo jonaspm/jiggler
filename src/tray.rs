@@ -71,21 +71,54 @@ impl TrayController {
         &self.ids
     }
 
-    /// Update the icon, tooltip, and action label to match runtime state.
+    /// Update the critical menu action first, then best-effort visual state.
+    ///
+    /// Icon/tooltip failures must never leave the menu unable to turn jiggling off.
     pub fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
-        if enabled == self.enabled {
-            return Ok(());
-        }
+        let toggle_item = &self.toggle_item;
+        let tray = &mut self.icon;
+        apply_enabled_state(
+            &mut self.enabled,
+            enabled,
+            || toggle_item.set_text(state_action_label(enabled)),
+            || {
+                let generated = state_icon(enabled)?;
+                tray.set_icon(Some(generated))
+                    .map_err(|error| format!("Could not update tray icon: {error}"))
+            },
+            || {
+                tray.set_tooltip(Some(state_tooltip(enabled)))
+                    .map_err(|error| format!("Could not update tray tooltip: {error}"))
+            },
+        )
+    }
+}
 
-        self.icon
-            .set_icon(Some(state_icon(enabled)?))
-            .map_err(|error| format!("Could not update tray icon: {error}"))?;
-        self.icon
-            .set_tooltip(Some(state_tooltip(enabled)))
-            .map_err(|error| format!("Could not update tray tooltip: {error}"))?;
-        self.toggle_item.set_text(state_action_label(enabled));
-        self.enabled = enabled;
-        Ok(())
+/// Apply state transition ordering independently of Win32 for focused regression tests.
+///
+/// The label and internal state are authoritative for control. Both visual updates
+/// are always attempted, and any errors are combined for the caller to log.
+fn apply_enabled_state(
+    enabled_state: &mut bool,
+    enabled: bool,
+    update_label: impl FnOnce(),
+    update_icon: impl FnOnce() -> Result<(), String>,
+    update_tooltip: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if enabled == *enabled_state {
+        return Ok(());
+    }
+
+    update_label();
+    let icon_result = update_icon();
+    let tooltip_result = update_tooltip();
+    *enabled_state = enabled;
+
+    match (icon_result, tooltip_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(icon_error), Err(tooltip_error)) => Err(format!("{icon_error}; {tooltip_error}")),
     }
 }
 
@@ -169,6 +202,7 @@ fn state_icon(enabled: bool) -> Result<Icon, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     /// State action labels are exact and change with application state.
     #[test]
@@ -187,5 +221,55 @@ mod tests {
         assert_ne!(off, on);
         assert!(off.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
         assert!(on.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+    }
+
+    /// The critical menu label changes before either fallible visual refresh.
+    #[test]
+    fn label_updates_before_visual_refresh() {
+        let mut enabled = false;
+        let order = RefCell::new(Vec::new());
+        let result = apply_enabled_state(
+            &mut enabled,
+            true,
+            || order.borrow_mut().push("label"),
+            || {
+                order.borrow_mut().push("icon");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("tooltip");
+                Ok(())
+            },
+        );
+
+        assert!(result.is_ok());
+        assert!(enabled);
+        assert_eq!(&*order.borrow(), &["label", "icon", "tooltip"]);
+    }
+
+    /// Both visual operations are attempted and their errors survive partial failure.
+    #[test]
+    fn visual_errors_are_combined_after_label_and_state_update() {
+        let mut enabled = false;
+        let order = RefCell::new(Vec::new());
+        let result = apply_enabled_state(
+            &mut enabled,
+            true,
+            || order.borrow_mut().push("label"),
+            || {
+                order.borrow_mut().push("icon");
+                Err("icon failed".to_owned())
+            },
+            || {
+                order.borrow_mut().push("tooltip");
+                Err("tooltip failed".to_owned())
+            },
+        )
+        .unwrap_err();
+
+        assert!(enabled);
+        assert_eq!(&*order.borrow(), &["label", "icon", "tooltip"]);
+        assert!(result.contains("icon failed"));
+        assert!(result.contains("tooltip failed"));
     }
 }
