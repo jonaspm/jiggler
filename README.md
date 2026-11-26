@@ -122,5 +122,3 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release --target x86_64-pc-windows-msvc
 ```
-
-`test-jiggler.ps1` is the preserved PowerShell reference and is not used by the Rust application.
