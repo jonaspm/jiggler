@@ -131,8 +131,12 @@ fn apply_enabled_state(
 pub fn forward_menu_events<T: 'static + Send>(
     proxy: winit::event_loop::EventLoopProxy<T>,
     wrap: impl Fn(MenuEvent) -> T + Send + Sync + 'static,
+    intercept: impl Fn(&MenuEvent) -> bool + Send + Sync + 'static,
 ) {
     MenuEvent::set_event_handler(Some(move |event| {
+        if intercept(&event) {
+            return;
+        }
         let _ = proxy.send_event(wrap(event));
     }));
 }

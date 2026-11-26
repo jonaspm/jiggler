@@ -64,7 +64,7 @@ pub fn run() -> Result<(), String> {
         }
     };
     let proxy = event_loop.create_proxy();
-    tray::forward_menu_events(proxy, UserEvent::Menu);
+    tray::forward_menu_events(proxy, UserEvent::Menu, settings::intercept_menu_event);
 
     let mut app = App::new(loaded.config, config_path, diagnostics);
     let loop_result = event_loop.run_app(&mut app);
@@ -87,6 +87,7 @@ struct App {
     diagnostics: Diagnostics,
     scheduler: JiggleScheduler,
     enabled: bool,
+    settings_open: bool,
     startup_error: Option<String>,
 }
 
@@ -101,6 +102,7 @@ impl App {
             config_path,
             diagnostics,
             enabled: false,
+            settings_open: false,
             startup_error: None,
         }
     }
@@ -142,11 +144,21 @@ impl App {
 
     /// Pause for Settings, persist only on Save, then resume immediately if previously ON.
     fn open_settings(&mut self) {
+        let parent = self.parent_hwnd();
+        if self.settings_open {
+            // Tray events are normally buffered by winit during this callback.
+            // This is a defensive fallback; the menu interceptor handles the
+            // actual repeated click synchronously inside the modal loop.
+            settings::focus_existing();
+            return;
+        }
+
         let was_enabled = self.enabled;
+        self.settings_open = true;
         // The native dialog runs a nested message loop, so stopping here guarantees no pulses.
         self.scheduler.stop();
-        let parent = self.parent_hwnd();
         let result = settings::open(&self.config, &self.config_path, parent, &self.diagnostics);
+        self.settings_open = false;
         match result {
             Ok(Some(config)) => {
                 self.config = config;
