@@ -43,9 +43,11 @@ impl TrayController {
             .and_then(|()| menu.append(&quit_item))
             .map_err(|error| format!("Could not build tray menu: {error}"))?;
 
+        // Do not set a Windows GUID. tray-icon 0.26.1 omits the GUID identity
+        // from tooltip modifications, so icons created with one cannot update
+        // their tooltip after launch.
         let icon = TrayIconBuilder::new()
             .with_id("jiggler")
-            .with_guid(0x6a67_676c_6572_5f74_7261_795f_3031)
             .with_menu(Box::new(menu))
             .with_tooltip(state_tooltip(false))
             .with_icon(state_icon(false)?)
@@ -209,6 +211,13 @@ mod tests {
     fn state_labels_are_exact() {
         assert_eq!(state_action_label(false), "Turn On");
         assert_eq!(state_action_label(true), "Turn Off");
+    }
+
+    /// Hover tooltips state the exact runtime state for every menu action.
+    #[test]
+    fn tooltip_labels_are_exact() {
+        assert_eq!(state_tooltip(false), "Jiggler - Off");
+        assert_eq!(state_tooltip(true), "Jiggler - On");
     }
 
     /// ON and OFF assets are visually distinct, opaque where drawn, and correctly sized.
