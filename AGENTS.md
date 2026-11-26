@@ -11,6 +11,7 @@
 
 - `rust-toolchain.toml` selects stable Rust with rustfmt/clippy and `x86_64-pc-windows-msvc`. Building requires VS 2022 Desktop C++ tools and the Windows SDK.
 - `.cargo/config.toml` statically links the CRT for the MSVC target; preserve this for the portable release binary.
+- `.github/workflows/ci.yml` verifies pull requests and `main`; `.github/workflows/release.yml` publishes executable/checksum assets on `v<Cargo.toml version>` tags, rejects version mismatches, and requires an up-to-date lockfile.
 - Run verification in this order:
 
   ```powershell

@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  windows:
+    name: Build and publish Windows release
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust toolchain and target
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
+
+      - name: Verify release tag
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = $metadata.packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version v$version."
+          }
+          "RELEASE_VERSION=$version" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release executable
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package assets
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_VERSION
+          $asset = "jiggler-v$version-x86_64-pc-windows-msvc.exe"
+          Copy-Item -LiteralPath "target\x86_64-pc-windows-msvc\release\jiggler.exe" -Destination $asset
+          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset`n" | Set-Content -LiteralPath "$asset.sha256" -Encoding ascii -NoNewline
+          "RELEASE_ASSET=$asset" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+          Write-Host "Packaged $asset"
+          Write-Host "SHA256 $hash"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --json tagName | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:GITHUB_REF_NAME $env:RELEASE_ASSET "$env:RELEASE_ASSET.sha256" --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $env:GITHUB_REF_NAME $env:RELEASE_ASSET "$env:RELEASE_ASSET.sha256" --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --title "Jiggler $env:GITHUB_REF_NAME"
+          }

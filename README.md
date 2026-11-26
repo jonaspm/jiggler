@@ -1,5 +1,7 @@
 # Jiggler
 
+[![CI](https://github.com/jonaspm/jiggler/actions/workflows/ci.yml/badge.svg)](https://github.com/jonaspm/jiggler/actions/workflows/ci.yml)
+
 Small Windows tray app that injects alternating **relative mouse movement** to reset user-idle signals. It starts **OFF** every launch and has no console window, installer, service, autostart entry, or elevation requirement.
 
 Supported platform: **Windows 10/11 x64**, built with stable Rust and the MSVC toolchain.
@@ -95,6 +97,22 @@ A missing file uses defaults silently. Invalid or corrupt configuration is **not
 - **Configuration warning:** inspect the path shown in the warning. The original file is preserved; correct it manually or use Settings to replace it with valid values.
 - **Pointer does not move:** check `%LOCALAPPDATA%\Jiggler\jiggler.log` for injection errors. Elevated applications and input-filtering software can block synthetic movement.
 - **Unexpected movement:** choose **Turn Off**, then adjust the magnitudes in Settings.
+
+## CI/CD
+
+GitHub Actions runs formatting, Clippy, tests, and the release build for pull requests and `main`.
+
+To publish a release, update the package version in `Cargo.toml`, run `cargo check` to refresh `Cargo.lock`, and commit both files. Then push a matching version tag:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The tag must match `v<Cargo.toml version>`. The release workflow re-runs verification, builds the portable executable, and publishes these GitHub Release assets:
+
+- `jiggler-v0.1.0-x86_64-pc-windows-msvc.exe`
+- `jiggler-v0.1.0-x86_64-pc-windows-msvc.exe.sha256`
 
 ## Verification
 
