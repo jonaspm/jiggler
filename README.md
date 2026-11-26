@@ -6,6 +6,8 @@ Small Windows tray app that injects alternating **relative mouse movement** to r
 
 Supported platform: **Windows 10/11 x64**, built with stable Rust and the MSVC toolchain.
 
+![Jiggler tray demo](assets/jiggler-demo.gif)
+
 ## Build
 
 Prerequisites:
