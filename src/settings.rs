@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::diagnostics::Diagnostics;
+use crate::hotkey::Hotkey;
 use crate::platform::to_wide;
 use std::cell::Cell;
 use std::path::Path;
@@ -12,35 +13,48 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
-use windows_sys::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETREADONLY, EM_SETSEL};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_F4,
+    VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetDlgItemTextW,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsChild, IsDialogMessageW, IsIconic, IsWindow,
-    IsWindowVisible, LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW, DM_SETDEFID, EN_CHANGE, ES_AUTOHSCROLL,
-    GWLP_USERDATA, HMENU, IDCANCEL, IDC_ARROW, IDOK, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_NCCREATE,
-    WM_NCDESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem,
+    GetDlgItemTextW, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, IsChild,
+    IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW, DM_SETDEFID, EN_CHANGE,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDCANCEL, IDC_ARROW, IDOK, MSG,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, UNICODE_NOCHAR,
+    WM_CHAR, WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_CUT, WM_DEADCHAR, WM_GETDLGCODE,
+    WM_KEYDOWN, WM_KEYUP, WM_NCCREATE, WM_NCDESTROY, WM_PASTE, WM_SETFONT, WM_SYSCHAR,
+    WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNDO, WM_UNICHAR, WNDCLASSW, WNDPROC, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const ID_INTERVAL: i32 = 100;
 const ID_MOVE_X: i32 = 101;
 const ID_MOVE_Y: i32 = 102;
 const ID_ERROR: i32 = 103;
+const ID_HOTKEY: i32 = 104;
+const ID_HOTKEY_CLEAR: i32 = 105;
 const ID_SAVE: i32 = IDOK;
 const ID_CANCEL: i32 = IDCANCEL;
 const SETTINGS_CLASS: &str = "JigglerSettingsDialog";
 const SETTINGS_TITLE: &str = "Jiggler Settings";
 const DIALOG_WIDTH: i32 = 420;
-const DIALOG_HEIGHT: i32 = 280;
+const DIALOG_HEIGHT: i32 = 340;
 
 thread_local! {
     static SETTINGS_HWND: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     static SETTINGS_PARENT: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+    /// Original `EDIT` window procedure replaced by `capture_proc`.
+    ///
+    /// A plain thread-local is safe because the app is single-instance and the
+    /// dialog is modal, so exactly one capture control exists per process at a time.
+    static CAPTURE_ORIGINAL_PROC: Cell<isize> = const { Cell::new(0) };
 }
 
 /// State borrowed by the native window procedure for one modal invocation.
@@ -84,6 +98,23 @@ impl ControlSpec<'_> {
             class: "EDIT",
             text,
             style: WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            x,
+            y,
+            width: 150,
+            height: 26,
+            id,
+        }
+    }
+
+    /// Build a read-only single-line edit used for press-to-capture.
+    ///
+    /// `ES_AUTOHSCROLL` is deliberately omitted: the text is always set
+    /// programmatically, so no scrolling behavior is needed.
+    fn capture(text: &str, x: i32, y: i32, id: i32) -> ControlSpec<'_> {
+        ControlSpec {
+            class: "EDIT",
+            text,
+            style: WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
             x,
             y,
             width: 150,
@@ -274,15 +305,52 @@ fn build_controls(hwnd: HWND, config: &Config) -> Result<(), String> {
         hwnd,
         ControlSpec::edit(&config.move_y.to_string(), 250, 100, ID_MOVE_Y),
     )?;
-    create_control(hwnd, ControlSpec::label("", 20, 145, 380, 40, ID_ERROR))?;
-    create_control(hwnd, ControlSpec::button("Save", 210, 205, ID_SAVE))?;
-    create_control(hwnd, ControlSpec::button("Cancel", 310, 205, ID_CANCEL))?;
+    create_control(
+        hwnd,
+        ControlSpec::label(
+            "Shortcut (Ctrl, Alt, Shift or Win + key):",
+            20,
+            144,
+            230,
+            20,
+            0,
+        ),
+    )?;
+    // The capture control is read-only so typing, paste, and drag-drop cannot
+    // change it; only the subclass records a key combination.
+    let hotkey_text = config.hotkey.format();
+    let capture = create_control(
+        hwnd,
+        ControlSpec::capture(&hotkey_text, 250, 140, ID_HOTKEY),
+    )?;
+    unsafe { SendMessageW(capture, EM_SETREADONLY, 1, 0) };
+    install_capture_subclass(capture)?;
+    create_control(
+        hwnd,
+        ControlSpec::label(
+            "Press a key combination. Clear disables it.",
+            20,
+            176,
+            280,
+            20,
+            0,
+        ),
+    )?;
+    create_control(
+        hwnd,
+        ControlSpec::button("Clear", 310, 172, ID_HOTKEY_CLEAR),
+    )?;
+    create_control(hwnd, ControlSpec::label("", 20, 205, 380, 40, ID_ERROR))?;
+    create_control(hwnd, ControlSpec::button("Save", 210, 265, ID_SAVE))?;
+    create_control(hwnd, ControlSpec::button("Cancel", 310, 265, ID_CANCEL))?;
 
     let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     for id in [
         ID_INTERVAL,
         ID_MOVE_X,
         ID_MOVE_Y,
+        ID_HOTKEY,
+        ID_HOTKEY_CLEAR,
         ID_ERROR,
         ID_SAVE,
         ID_CANCEL,
@@ -334,6 +402,171 @@ fn create_control(parent: HWND, spec: ControlSpec<'_>) -> Result<HWND, String> {
     } else {
         Ok(control)
     }
+}
+
+/// Subclass the capture control so key presses are recorded instead of typed.
+fn install_capture_subclass(control: HWND) -> Result<(), String> {
+    let procedure: unsafe extern "system" fn(HWND, u32, usize, isize) -> isize = capture_proc;
+    // `SetWindowLongPtrW` takes an `isize`, so route the pointer through `usize`
+    // first; clippy rejects a direct function-pointer-to-integer cast.
+    let replacement = procedure as usize as isize;
+    let original = unsafe { SetWindowLongPtrW(control, GWLP_WNDPROC, replacement) };
+    if original == 0 {
+        return Err(format!(
+            "Could not subclass the shortcut field (Windows error {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    CAPTURE_ORIGINAL_PROC.with(|cell| cell.set(original));
+    Ok(())
+}
+
+/// Window procedure for the press-to-capture shortcut field.
+///
+/// Key and character messages never reach the `EDIT` default behavior, so the
+/// field cannot be typed into; `WM_GETDLGCODE` is chained so the dialog manager
+/// keeps ownership of Tab, Enter, Escape, and Alt mnemonics.
+unsafe extern "system" fn capture_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    match message {
+        // Chaining keeps the EDIT's DLGC_* codes, so the control never becomes a
+        // keyboard trap that swallows Tab/Enter/Escape.
+        WM_GETDLGCODE => call_original(hwnd, message, wparam, lparam),
+
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let key = wparam as u16;
+            if Hotkey::is_modifier_key(key) {
+                // A modifier-only press records nothing; the combination is only
+                // known once the non-modifier key arrives.
+                return 0;
+            }
+            if is_dialog_passthrough(key, message) {
+                return call_original(hwnd, message, wparam, lparam);
+            }
+            let _ = capture_hotkey(hwnd, key, current_modifier_mask());
+            0
+        }
+
+        // Swallow everything that could insert, remove, or replace text.
+        WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR | WM_PASTE
+        | WM_CUT | WM_CLEAR | WM_UNDO => 0,
+
+        // `WM_UNICHAR` is a query: returning 0 would make the sender believe this
+        // window accepts Unicode input, so the documented "no char" answer is used.
+        WM_UNICHAR => UNICODE_NOCHAR as isize,
+
+        WM_NCDESTROY => {
+            let original = CAPTURE_ORIGINAL_PROC.with(|cell| cell.replace(0));
+            // Chain with the captured value: the thread-local is already cleared,
+            // so `call_original` would otherwise fall back to `DefWindowProcW`.
+            let result = call_window_proc(original, hwnd, message, wparam, lparam);
+            if original != 0 {
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original) };
+            }
+            result
+        }
+
+        _ => call_original(hwnd, message, wparam, lparam),
+    }
+}
+
+/// Forward a message to the currently installed original window procedure.
+unsafe fn call_original(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+    let original = CAPTURE_ORIGINAL_PROC.with(|cell| cell.get());
+    unsafe { call_window_proc(original, hwnd, message, wparam, lparam) }
+}
+
+/// Invoke a stored window procedure, falling back to the default proc.
+unsafe fn call_window_proc(
+    original: isize,
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if original == 0 {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let procedure: WNDPROC = Some(unsafe {
+        std::mem::transmute::<isize, unsafe extern "system" fn(HWND, u32, usize, isize) -> isize>(
+            original,
+        )
+    });
+    unsafe { CallWindowProcW(procedure, hwnd, message, wparam, lparam) }
+}
+
+/// Keys the dialog manager owns, which must never be captured as a shortcut.
+fn is_dialog_passthrough(key: u16, message: u32) -> bool {
+    match key {
+        // Focus navigation plus the default and cancel buttons.
+        VK_TAB | VK_RETURN | VK_ESCAPE => true,
+        // `Alt+F4` arrives as WM_SYSKEYDOWN and must still close the dialog.
+        VK_F4 => message == WM_SYSKEYDOWN,
+        _ => false,
+    }
+}
+
+/// Commit one captured key press. `modifiers` is injected so this is unit-testable.
+///
+/// Both the success and the failure path update the dialog, so a test can assert
+/// the visible result without going through the window procedure.
+fn capture_hotkey(control: HWND, key: u16, modifiers: u32) -> Result<(), String> {
+    let hotkey = match Hotkey::from_capture(modifiers, key) {
+        Ok(hotkey) => hotkey,
+        Err(error) => {
+            if let Some(dialog) = dialog_of(control) {
+                set_error_text(dialog, &format!("Error: {error}"));
+            }
+            return Err(error);
+        }
+    };
+
+    let text = to_wide(&hotkey.format());
+    unsafe { SetWindowTextW(control, text.as_ptr()) };
+    if let Some(dialog) = dialog_of(control) {
+        set_error_text(dialog, "");
+    }
+    Ok(())
+}
+
+/// Return the dialog that owns `control`, if it still has a parent.
+fn dialog_of(control: HWND) -> Option<HWND> {
+    let parent = unsafe { GetParent(control) };
+    if parent.is_null() {
+        None
+    } else {
+        Some(parent)
+    }
+}
+
+/// `MOD_*` mask from the calling thread's live keyboard state.
+///
+/// A commit-time snapshot is used instead of an accumulated keydown/keyup state
+/// machine so a keyup lost to a focus change cannot poison the next capture.
+unsafe fn current_modifier_mask() -> u32 {
+    let mut mask = 0;
+    if key_is_down(VK_CONTROL) {
+        mask |= MOD_CONTROL;
+    }
+    if key_is_down(VK_MENU) {
+        mask |= MOD_ALT;
+    }
+    if key_is_down(VK_SHIFT) {
+        mask |= MOD_SHIFT;
+    }
+    if key_is_down(VK_LWIN) || key_is_down(VK_RWIN) {
+        mask |= MOD_WIN;
+    }
+    mask
+}
+
+/// `true` when the high bit of `GetKeyState` reports the key as held.
+unsafe fn key_is_down(key: u16) -> bool {
+    (unsafe { GetKeyState(key as i32) } as u16 & 0x8000) != 0
 }
 
 /// Resize and center the dialog using the current monitor's DPI.
@@ -443,11 +676,20 @@ unsafe extern "system" fn dialog_proc(
             1
         }
         WM_COMMAND => {
+            let id = (wparam & 0xffff) as i32;
+            let notification = (wparam >> 16) as u32;
+            if id == ID_HOTKEY_CLEAR {
+                // Clearing is button-only: Delete and Backspace stay capturable
+                // keys, so a stray edit cannot silently disable the shortcut.
+                // Handled before borrowing the session so the EN_CHANGE that
+                // SetWindowTextW raises cannot re-enter with a second borrow.
+                set_control_text(GetDlgItem(hwnd, ID_HOTKEY), "");
+                set_error_text(hwnd, "");
+                return 0;
+            }
             let Some(session) = session_mut(hwnd) else {
                 return DefWindowProcW(hwnd, message, wparam, lparam);
             };
-            let id = (wparam & 0xffff) as i32;
-            let notification = (wparam >> 16) as u32;
             if notification == EN_CHANGE {
                 set_error_text(hwnd, "");
             }
@@ -498,8 +740,12 @@ fn save_draft(hwnd: HWND, session: &mut SettingsSession<'_>) -> bool {
         Ok(value) => value,
         Err(error) => return show_dialog_error(hwnd, session, &error),
     };
+    let hotkey = match control_text(hwnd, ID_HOTKEY) {
+        Ok(value) => value,
+        Err(error) => return show_dialog_error(hwnd, session, &error),
+    };
 
-    let config = match parse_draft(&interval, &horizontal, &vertical) {
+    let config = match parse_draft(&interval, &horizontal, &vertical, &hotkey) {
         Ok(config) => config,
         Err(error) => return show_dialog_error(hwnd, session, &error),
     };
@@ -508,8 +754,11 @@ fn save_draft(hwnd: HWND, session: &mut SettingsSession<'_>) -> bool {
     }
 
     session.diagnostics.info(format!(
-        "Settings saved: interval_ms={}, move_x={}, move_y={}",
-        config.interval_ms, config.move_x, config.move_y
+        "Settings saved: interval_ms={}, move_x={}, move_y={}, hotkey={}",
+        config.interval_ms,
+        config.move_x,
+        config.move_y,
+        config.hotkey.format()
     ));
     session.result = Some(config);
     true
@@ -526,9 +775,17 @@ fn show_dialog_error(hwnd: HWND, session: &SettingsSession<'_>, error: &str) -> 
 fn set_error_text(hwnd: HWND, text: &str) {
     let error = unsafe { GetDlgItem(hwnd, ID_ERROR) };
     if !error.is_null() {
-        let text = to_wide(text);
-        unsafe { SetWindowTextW(error, text.as_ptr()) };
+        set_control_text(error, text);
     }
+}
+
+/// Replace one control's text, ignoring a control that no longer exists.
+fn set_control_text(control: HWND, text: &str) {
+    if control.is_null() {
+        return;
+    }
+    let text = to_wide(text);
+    unsafe { SetWindowTextW(control, text.as_ptr()) };
 }
 
 /// Read one edit control into an owned String.
@@ -537,7 +794,11 @@ fn control_text(hwnd: HWND, id: i32) -> Result<String, String> {
     if control.is_null() {
         return Err("Could not read a Settings field.".to_owned());
     }
-    let mut buffer = [0u16; 64];
+    // 128 UTF-16 units is the read buffer for every field, chosen to cover the
+    // longest canonical shortcut text (`Ctrl+Alt+Shift+Win+PageDown`, 29 chars)
+    // with room to spare. It is not a text limit: `ID_HOTKEY` gets no
+    // `EM_LIMITTEXT`, because the field is only ever written programmatically.
+    let mut buffer = [0u16; 128];
     let length = unsafe { GetDlgItemTextW(hwnd, id, buffer.as_mut_ptr(), buffer.len() as i32) };
     Ok(String::from_utf16_lossy(&buffer[..length as usize]))
 }
@@ -554,7 +815,7 @@ unsafe fn session_mut(hwnd: HWND) -> Option<&'static mut SettingsSession<'static
     }
 }
 
-/// Parse and validate the three editable fields before any disk write.
+/// Parse and validate the four editable fields before any disk write.
 ///
 /// Keeping this separate from the window procedure gives the dialog and tests
 /// exactly the same validation rules as persisted configuration.
@@ -562,6 +823,7 @@ pub(crate) fn parse_draft(
     interval: &str,
     horizontal: &str,
     vertical: &str,
+    hotkey: &str,
 ) -> Result<Config, String> {
     let interval_ms = interval
         .trim()
@@ -575,11 +837,15 @@ pub(crate) fn parse_draft(
         .trim()
         .parse::<i32>()
         .map_err(|_| "Vertical movement must be a whole number from 0 to 100.".to_owned())?;
+    // An empty capture field is the explicit "no shortcut" state, matching
+    // `hotkey = ""` in TOML, so it is not an error here.
+    let hotkey = Hotkey::parse(hotkey)?;
 
     let config = Config {
         interval_ms,
         move_x,
         move_y,
+        hotkey,
     };
     config.validate()?;
     Ok(config)
@@ -594,7 +860,7 @@ mod tests {
     use tray_icon::menu::MenuId;
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, DLGC_WANTALLKEYS};
 
     struct TestWindow(HWND);
 
@@ -641,7 +907,7 @@ mod tests {
         hwnd
     }
 
-    /// Save and Cancel must remain fully inside the dialog's client area.
+    /// Save, Cancel, and Clear must remain fully inside the dialog's client area.
     #[test]
     fn action_buttons_fit_dialog_client_area() {
         let directory = tempdir().unwrap();
@@ -659,15 +925,31 @@ mod tests {
             DIALOG_HEIGHT,
         ));
         let hwnd = window.0;
+        // `create_control` scales children by the dialog's DPI, so the dialog must
+        // be resized to its real scaled size first; otherwise this assertion only
+        // holds at 96 DPI.
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                scale(DIALOG_WIDTH, dpi),
+                scale(DIALOG_HEIGHT, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
         build_controls(hwnd, &session.config).unwrap();
 
         let mut client = RECT::default();
         let mut origin = POINT::default();
         assert_ne!(unsafe { GetClientRect(hwnd, &mut client) }, 0);
         assert_ne!(unsafe { ClientToScreen(hwnd, &mut origin) }, 0);
+        assert!(!unsafe { GetDlgItem(hwnd, ID_HOTKEY) }.is_null());
 
         let mut bounds = Vec::new();
-        for id in [ID_SAVE, ID_CANCEL] {
+        for id in [ID_SAVE, ID_CANCEL, ID_HOTKEY_CLEAR] {
             let control = unsafe { GetDlgItem(hwnd, id) };
             assert!(!control.is_null());
             let mut rect = RECT::default();
@@ -865,11 +1147,12 @@ mod tests {
     #[test]
     fn parses_valid_draft() {
         assert_eq!(
-            parse_draft("1000", "2", "3").unwrap(),
+            parse_draft("1000", "2", "3", "Ctrl+Alt+J").unwrap(),
             Config {
                 interval_ms: 1_000,
                 move_x: 2,
                 move_y: 3,
+                hotkey: Hotkey::default(),
             }
         );
     }
@@ -877,22 +1160,218 @@ mod tests {
     /// Empty and nonnumeric fields stay in the dialog with field-specific errors.
     #[test]
     fn rejects_malformed_draft_fields() {
-        assert!(parse_draft("", "2", "3").unwrap_err().contains("Interval"));
-        assert!(parse_draft("1000", "x", "3")
+        assert!(parse_draft("", "2", "3", "Ctrl+Alt+J")
+            .unwrap_err()
+            .contains("Interval"));
+        assert!(parse_draft("1000", "x", "3", "Ctrl+Alt+J")
             .unwrap_err()
             .contains("Horizontal"));
-        assert!(parse_draft("1000", "2", "1.5")
+        assert!(parse_draft("1000", "2", "1.5", "Ctrl+Alt+J")
             .unwrap_err()
             .contains("Vertical"));
+        assert!(parse_draft("1000", "2", "3", "J")
+            .unwrap_err()
+            .contains("Shortcut"));
+        assert!(parse_draft("1000", "2", "3", "Ctrl+Foo")
+            .unwrap_err()
+            .contains("Shortcut"));
+    }
+
+    /// An empty shortcut field is the explicit disabled state, not an error.
+    #[test]
+    fn empty_draft_hotkey_is_disabled() {
+        let config = parse_draft("1000", "2", "3", "").unwrap();
+        assert_eq!(config.hotkey, Hotkey::Disabled);
+        assert_eq!(config.hotkey.registration(), None);
     }
 
     /// Boundary and cross-field validation is shared with persisted configuration.
     #[test]
     fn rejects_out_of_range_and_no_op_drafts() {
-        assert!(parse_draft("99", "2", "3").is_err());
-        assert!(parse_draft("300001", "2", "3").is_err());
-        assert!(parse_draft("1000", "101", "3").is_err());
-        assert!(parse_draft("1000", "0", "0").is_err());
-        assert!(parse_draft("100", "0", "100").is_ok());
+        assert!(parse_draft("99", "2", "3", "Ctrl+Alt+J").is_err());
+        assert!(parse_draft("300001", "2", "3", "Ctrl+Alt+J").is_err());
+        assert!(parse_draft("1000", "101", "3", "Ctrl+Alt+J").is_err());
+        assert!(parse_draft("1000", "0", "0", "Ctrl+Alt+J").is_err());
+        assert!(parse_draft("100", "0", "100", "Ctrl+Alt+J").is_ok());
+    }
+
+    /// Run `test` against a hidden dialog that has real controls.
+    ///
+    /// The session stays on this stack frame so the dialog's `GWLP_USERDATA`
+    /// pointer can never dangle while the window is still alive.
+    fn with_dialog_controls(test: impl FnOnce(HWND)) {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let diagnostics = Diagnostics::new(&directory.path().join("jiggler.log"));
+        let mut session = SettingsSession {
+            config: Config::default(),
+            path: &path,
+            diagnostics: &diagnostics,
+            result: None,
+        };
+        let window = TestWindow(create_hidden_dialog(&mut session));
+        let hwnd = window.0;
+        build_controls(hwnd, &session.config).unwrap();
+        test(hwnd);
+    }
+
+    /// A recorded combination replaces the field text and clears the inline error.
+    #[test]
+    fn capture_field_records_combo() {
+        with_dialog_controls(|hwnd| {
+            let capture = unsafe { GetDlgItem(hwnd, ID_HOTKEY) };
+            assert!(!capture.is_null());
+
+            capture_hotkey(capture, 0x4A, MOD_CONTROL | MOD_ALT).unwrap();
+
+            assert_eq!(control_text(hwnd, ID_HOTKEY).unwrap(), "Ctrl+Alt+J");
+            assert_eq!(control_text(hwnd, ID_ERROR).unwrap(), "");
+        });
+    }
+
+    /// A bare key leaves the previous text and shows the modifier rule inline.
+    #[test]
+    fn capture_field_rejects_bare_key() {
+        with_dialog_controls(|hwnd| {
+            let capture = unsafe { GetDlgItem(hwnd, ID_HOTKEY) };
+            let before = control_text(hwnd, ID_HOTKEY).unwrap();
+
+            assert!(capture_hotkey(capture, 0x4A, 0).is_err());
+
+            assert_eq!(control_text(hwnd, ID_HOTKEY).unwrap(), before);
+            assert!(control_text(hwnd, ID_ERROR)
+                .unwrap()
+                .contains("must include"));
+        });
+    }
+
+    /// Keys outside the supported table cannot become a shortcut.
+    #[test]
+    fn capture_field_rejects_unsupported_key() {
+        with_dialog_controls(|hwnd| {
+            let capture = unsafe { GetDlgItem(hwnd, ID_HOTKEY) };
+            let before = control_text(hwnd, ID_HOTKEY).unwrap();
+
+            // VK_SNAPSHOT is deliberately absent from the key table.
+            assert!(capture_hotkey(capture, 0x2C, MOD_CONTROL).is_err());
+
+            assert_eq!(control_text(hwnd, ID_HOTKEY).unwrap(), before);
+            assert!(control_text(hwnd, ID_ERROR).unwrap().starts_with("Error:"));
+        });
+    }
+
+    /// Typed characters never reach the field: the subclass swallows them.
+    #[test]
+    fn capture_field_ignores_typed_characters() {
+        with_dialog_controls(|hwnd| {
+            let capture = unsafe { GetDlgItem(hwnd, ID_HOTKEY) };
+            let before = control_text(hwnd, ID_HOTKEY).unwrap();
+
+            unsafe { SendMessageW(capture, WM_CHAR, b'x' as usize, 0) };
+
+            assert_eq!(control_text(hwnd, ID_HOTKEY).unwrap(), before);
+        });
+    }
+
+    /// The Clear button empties the field and leaves the dialog open.
+    #[test]
+    fn clear_button_empties_capture_field() {
+        with_dialog_controls(|hwnd| {
+            assert_eq!(
+                control_text(hwnd, ID_HOTKEY).unwrap(),
+                Hotkey::default().format()
+            );
+
+            unsafe { SendMessageW(hwnd, WM_COMMAND, ID_HOTKEY_CLEAR as usize, 0) };
+
+            assert_eq!(control_text(hwnd, ID_HOTKEY).unwrap(), "");
+            assert_ne!(
+                unsafe { IsWindow(hwnd) },
+                0,
+                "Clear must not close the dialog"
+            );
+        });
+    }
+
+    /// Keys the dialog manager owns are never recorded, on either key-down kind.
+    #[test]
+    fn dialog_owned_keys_are_never_captured() {
+        for key in [VK_TAB, VK_RETURN, VK_ESCAPE] {
+            for message in [WM_KEYDOWN, WM_SYSKEYDOWN] {
+                assert!(
+                    is_dialog_passthrough(key, message),
+                    "key {key:#x} on message {message:#x} must pass through"
+                );
+            }
+        }
+        // `Alt+F4` only exists as a system key press, so a plain F4 stays capturable.
+        assert!(is_dialog_passthrough(VK_F4, WM_SYSKEYDOWN));
+        assert!(!is_dialog_passthrough(VK_F4, WM_KEYDOWN));
+        assert!(!is_dialog_passthrough(0x4A, WM_KEYDOWN));
+    }
+
+    /// A modifier-only press records nothing and never reads the keyboard state.
+    #[test]
+    fn capture_field_ignores_modifier_only_presses() {
+        with_dialog_controls(|hwnd| {
+            let capture = unsafe { GetDlgItem(hwnd, ID_HOTKEY) };
+            let before = control_text(hwnd, ID_HOTKEY).unwrap();
+
+            for key in [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN] {
+                unsafe { SendMessageW(capture, WM_KEYDOWN, key as usize, 0) };
+            }
+
+            assert_eq!(control_text(hwnd, ID_HOTKEY).unwrap(), before);
+            assert_eq!(control_text(hwnd, ID_ERROR).unwrap(), "");
+        });
+    }
+
+    /// Chaining `WM_GETDLGCODE` keeps Tab/Enter/Escape with the dialog manager.
+    #[test]
+    fn capture_field_keeps_dialog_keyboard_ownership() {
+        with_dialog_controls(|hwnd| {
+            let capture = unsafe { GetDlgItem(hwnd, ID_HOTKEY) };
+
+            let codes = unsafe { SendMessageW(capture, WM_GETDLGCODE, 0, 0) } as u32;
+
+            assert_eq!(
+                codes & DLGC_WANTALLKEYS,
+                0,
+                "claiming every key would make the dialog impossible to leave"
+            );
+        });
+    }
+
+    /// The subclass must be gone once the dialog is destroyed, so a later dialog
+    /// can never chain into a dead window procedure.
+    #[test]
+    fn capture_subclass_is_removed_when_the_dialog_is_destroyed() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let diagnostics = Diagnostics::new(&directory.path().join("jiggler.log"));
+        let mut session = SettingsSession {
+            config: Config::default(),
+            path: &path,
+            diagnostics: &diagnostics,
+            result: None,
+        };
+        // `TestWindow` guarantees the HWND is destroyed even if an assertion
+        // below panics, so no live window can leak into the rest of the run.
+        let window = TestWindow(create_hidden_dialog(&mut session));
+        let hwnd = window.0;
+        build_controls(hwnd, &session.config).unwrap();
+        assert_ne!(
+            CAPTURE_ORIGINAL_PROC.with(|cell| cell.get()),
+            0,
+            "the subclass must be installed while the dialog lives"
+        );
+
+        unsafe { DestroyWindow(hwnd) };
+
+        assert_eq!(
+            CAPTURE_ORIGINAL_PROC.with(|cell| cell.get()),
+            0,
+            "WM_NCDESTROY must clear the stored original procedure"
+        );
     }
 }

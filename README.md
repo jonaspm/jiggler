@@ -47,15 +47,18 @@ Only one instance runs per interactive Windows session. A second launch exits si
 
 ## Settings
 
-**Settings...** opens a small native dialog with three fields:
+**Settings...** opens a small native dialog with four fields:
 
 | Field | Valid range | Default |
 | --- | --- | --- |
 | Interval (milliseconds) | `100..=300000` | `1000` |
 | Horizontal movement (pixels) | `0..=100` | `2` |
 | Vertical movement (pixels) | `0..=100` | `2` |
+| Shortcut | Ctrl, Alt, Shift or Win plus one key, or empty to disable | `Ctrl+Alt+J` |
 
 Both movement axes cannot be zero. Invalid input remains in the dialog with an inline error. **Save** validates and persists the values before applying them. **Cancel** changes nothing.
+
+The **Shortcut** field is press-to-capture: focus it and press the combination you want. **Clear** empties the field and disables the shortcut. Modifier-only presses record nothing, and a key pressed without a modifier is rejected with an inline error. `Tab`, `Enter`, and `Escape` are handled by the dialog for navigation and are passed through rather than captured, so the dialog can always be left from the keyboard. The shortcut is inactive while the dialog is open, and no press made during the dialog is queued to fire after Save or Cancel.
 
 Jiggling pauses while the dialog is open. If it was ON beforehand, either Save or Cancel resumes it with an immediate pulse.
 
@@ -71,13 +74,28 @@ Example:
 interval_ms = 1000
 move_x = 2
 move_y = 2
+hotkey = "Ctrl+Alt+J"
 ```
 
 A missing file uses defaults silently. Invalid or corrupt configuration is **not overwritten**: Jiggler preserves the original file, shows a warning, and uses defaults for that launch. Saving valid settings atomically replaces the file.
 
+## Keyboard shortcut
+
+Jiggler registers one global shortcut that toggles jiggling ON/OFF. The default is `Ctrl+Alt+J`.
+
+- Syntax is `Modifier+Key`, case-insensitive and whitespace-tolerant. `Control` and `Ctrl` are interchangeable, as are `Windows` and `Win`.
+- At least one modifier is required. A bare key such as `J` is rejected.
+- Modifier order in the input is free. Saved and displayed text always uses the canonical order **Ctrl, Alt, Shift, Win**.
+- `hotkey = ""` disables the shortcut; nothing is registered.
+- Supported key names: `A`-`Z`, `0`-`9`, `F1`-`F24`, `Left`/`Right`/`Up`/`Down` (aliases `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`), `Home`, `End`, `PageUp`/`PgUp`, `PageDown`/`PgDn`, `Insert`/`Ins`, `Delete`/`Del`, `Space`, `Backspace`, `Tab`, `Enter`/`Return`, `Escape`/`Esc`, `NumPad0`-`NumPad9`, `Multiply`, `Add`, `Subtract`, `Decimal`, `Divide`. Any other key is rejected.
+- A registered shortcut is consumed system-wide and holding it toggles exactly once.
+- If Windows refuses the registration, Jiggler logs the error, shows one warning, and keeps running; the tray menu still toggles jiggling.
+- A configuration file without a `hotkey` key uses `Ctrl+Alt+J` at runtime. The file is never rewritten on load, so the key only appears in it after you save Settings.
+
 ## Safety and behavior
 
 - Uses Windows `SendInput` with `MOUSEEVENTF_MOVE` only: no clicks, wheel, keyboard, or absolute positioning.
+- Registers at most one global shortcut with `RegisterHotKey` and `MOD_NOREPEAT` on a dedicated thread. No keystrokes are ever injected.
 - Checks that the current input desktop is named `Default` before every injection. Locked/secure desktops are skipped safely and retried on later pulses.
 - Uses a monotonic scheduler. After system sleep it emits at most one due pulse, never a catch-up burst.
 - Logs fatal, injection, tray, and configuration errors best-effort to `%LOCALAPPDATA%\Jiggler\jiggler.log`. The active log is capped at 1 MiB with one `.1` backup; identical messages are coalesced for 60 seconds.
@@ -86,6 +104,8 @@ A missing file uses defaults silently. Invalid or corrupt configuration is **not
 ## Limitations
 
 - Windows 10/11 x64 only.
+- The registered shortcut combination is intercepted system-wide and is unavailable to other applications while Jiggler runs.
+- Some OS-reserved combinations cannot be registered; Windows reports this at registration time rather than at validation time.
 - Synthetic input may be ignored by games, anti-cheat software, remote-control tools, or other applications that filter injected events.
 - A normal-integrity process may be unable to inject into elevated applications because of Windows UIPI.
 - Movement is intentionally small but can still move the pointer. No clicks or key presses are generated.
@@ -96,6 +116,7 @@ A missing file uses defaults silently. Invalid or corrupt configuration is **not
 
 - **No tray icon:** open notification-area overflow. If Explorer was restarted, the app should re-register automatically; otherwise quit and relaunch.
 - **Second launch does nothing:** another instance already owns the interactive session. Use the existing tray icon.
+- **Shortcut does nothing:** another application may already own the combination. Check `%LOCALAPPDATA%\Jiggler\jiggler.log` for the registration error, then pick a different combination in Settings or use the tray menu.
 - **Configuration warning:** inspect the path shown in the warning. The original file is preserved; correct it manually or use Settings to replace it with valid values.
 - **Pointer does not move:** check `%LOCALAPPDATA%\Jiggler\jiggler.log` for injection errors. Elevated applications and input-filtering software can block synthetic movement.
 - **Unexpected movement:** choose **Turn Off**, then adjust the magnitudes in Settings.
@@ -107,14 +128,14 @@ GitHub Actions runs formatting, Clippy, tests, and the release build for pull re
 To publish a release, update the package version in `Cargo.toml`, run `cargo check` to refresh `Cargo.lock`, and commit both files. Then push a matching version tag:
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The tag must match `v<Cargo.toml version>`. The release workflow re-runs verification, builds the portable executable, and publishes these GitHub Release assets:
 
-- `jiggler-v0.1.0-x86_64-pc-windows-msvc.exe`
-- `jiggler-v0.1.0-x86_64-pc-windows-msvc.exe.sha256`
+- `jiggler-v0.2.0-x86_64-pc-windows-msvc.exe`
+- `jiggler-v0.2.0-x86_64-pc-windows-msvc.exe.sha256`
 
 ## Verification
 

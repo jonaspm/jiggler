@@ -1,5 +1,6 @@
 //! Persistent configuration loading, validation, and atomic saving.
 
+use crate::hotkey::Hotkey;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -28,6 +29,12 @@ pub struct Config {
     pub move_x: i32,
     /// Positive vertical magnitude in pixels.
     pub move_y: i32,
+    /// Global toggle shortcut; `Hotkey::Disabled` when `hotkey = ""`.
+    ///
+    /// Declared last so `toml::to_string` keeps the original three lines in order.
+    /// `Hotkey` is a `Copy` enum, so `Config` keeps `Copy` and no `String` field
+    /// is introduced.
+    pub hotkey: Hotkey,
 }
 
 /// Result of a best-effort configuration load.
@@ -46,6 +53,7 @@ impl Default for Config {
             interval_ms: 1_000,
             move_x: 2,
             move_y: 2,
+            hotkey: Hotkey::default(),
         }
     }
 }
@@ -65,6 +73,9 @@ impl Config {
         if self.move_x == 0 && self.move_y == 0 {
             return Err("Horizontal and vertical movement cannot both be zero.".to_owned());
         }
+        // Defense in depth: a `Config` built in code must not slip an unsupported
+        // shortcut past `save_to`, because `parse` is bypassed in that path.
+        self.hotkey.validate()?;
         Ok(())
     }
 }
