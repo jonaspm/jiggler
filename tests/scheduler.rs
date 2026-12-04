@@ -1,4 +1,5 @@
 use jiggler::config::Config;
+use jiggler::hotkey::Hotkey;
 use jiggler::scheduler::{JiggleScheduler, Pulse};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ fn scheduler() -> (JiggleScheduler, Instant) {
             interval_ms: 1_000,
             move_x: 2,
             move_y: 3,
+            hotkey: Hotkey::default(),
         }),
         now,
     )
@@ -96,6 +98,7 @@ fn reconfigures_interval_for_next_run() {
         interval_ms: 250,
         move_x: 5,
         move_y: 0,
+        hotkey: Hotkey::default(),
     });
     assert_eq!(scheduler.start(now), Some(Pulse { dx: 5, dy: 0 }));
     assert_eq!(

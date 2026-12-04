@@ -6,6 +6,8 @@
 pub mod app;
 pub mod config;
 pub mod diagnostics;
+pub mod hotkey;
+pub mod hotkey_thread;
 pub mod input;
 pub mod platform;
 pub mod scheduler;

@@ -2,6 +2,8 @@
 
 use crate::config::{self, Config, CONFIG_FILE_NAME};
 use crate::diagnostics::Diagnostics;
+use crate::hotkey::Hotkey;
+use crate::hotkey_thread::{HotkeyController, HotkeyGate, HotkeyToken};
 use crate::input::{self, InjectionOutcome};
 use crate::platform::{self, Instance};
 use crate::scheduler::{JiggleScheduler, Pulse};
@@ -9,6 +11,7 @@ use crate::settings;
 use crate::tray::{self, TrayController};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use tray_icon::menu::MenuEvent;
 use windows_sys::Win32::Foundation::HWND;
@@ -19,10 +22,26 @@ use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
-/// Events forwarded from tray-icon's process-wide menu callback.
+/// Events forwarded from tray-icon's process-wide menu callback and the hotkey thread.
 enum UserEvent {
     /// A context-menu item was activated.
     Menu(MenuEvent),
+    /// The registered global shortcut was pressed, stamped with a gate token.
+    Hotkey(HotkeyToken),
+}
+
+/// Build the single user-facing shortcut failure message.
+fn shortcut_failure_message(error: &str) -> String {
+    format!("{error}\n\nJiggler keeps running. Use the tray menu to turn jiggling on or off.")
+}
+
+/// Log a registration failure and show exactly one warning box.
+///
+/// Every failed registration attempt funnels through here, so "exactly one
+/// warning" holds per attempt and the tray menu keeps working either way.
+fn report_registration_failure(diagnostics: &Diagnostics, error: &str) {
+    diagnostics.warn(format!("Shortcut registration failed: {error}"));
+    platform::show_warning("Jiggler Shortcut", &shortcut_failure_message(error));
 }
 
 /// Run the tray application until the user quits.
@@ -64,9 +83,33 @@ pub fn run() -> Result<(), String> {
         }
     };
     let proxy = event_loop.create_proxy();
-    tray::forward_menu_events(proxy, UserEvent::Menu, settings::intercept_menu_event);
+    tray::forward_menu_events(
+        proxy.clone(),
+        UserEvent::Menu,
+        settings::intercept_menu_event,
+    );
 
-    let mut app = App::new(loaded.config, config_path, diagnostics);
+    // The gate and controller are created before the loop runs so a press that
+    // lands during startup is buffered by winit and delivered with a live epoch.
+    let gate = Arc::new(HotkeyGate::new());
+    let hotkey = match HotkeyController::spawn(proxy, UserEvent::Hotkey, Arc::clone(&gate)) {
+        Ok(controller) => {
+            // Startup registration happens before `run_app`; one warning box on failure.
+            if let Err(error) = controller.apply(loaded.config.hotkey) {
+                report_registration_failure(&diagnostics, &error);
+            }
+            controller
+        }
+        Err(error) => {
+            // `disabled()` makes every later `apply` fail, so warn exactly once here
+            // rather than again from the startup registration path.
+            diagnostics.error(&error);
+            platform::show_warning("Jiggler Shortcut", &shortcut_failure_message(&error));
+            HotkeyController::disabled()
+        }
+    };
+
+    let mut app = App::new(loaded.config, config_path, diagnostics, hotkey, gate);
     let loop_result = event_loop.run_app(&mut app);
     if let Err(error) = &loop_result {
         app.diagnostics.error(format!("Event loop failed: {error}"));
@@ -86,6 +129,10 @@ struct App {
     config_path: PathBuf,
     diagnostics: Diagnostics,
     scheduler: JiggleScheduler,
+    /// Owner of the shortcut registration thread; dropped with `App`.
+    hotkey: HotkeyController,
+    /// Suppression/epoch state shared with the registration thread.
+    gate: Arc<HotkeyGate>,
     enabled: bool,
     settings_open: bool,
     startup_error: Option<String>,
@@ -93,7 +140,13 @@ struct App {
 
 impl App {
     /// Construct the initial OFF state; no pulse is scheduled at launch.
-    fn new(config: Config, config_path: PathBuf, diagnostics: Diagnostics) -> Self {
+    fn new(
+        config: Config,
+        config_path: PathBuf,
+        diagnostics: Diagnostics,
+        hotkey: HotkeyController,
+        gate: Arc<HotkeyGate>,
+    ) -> Self {
         Self {
             window: None,
             tray: None,
@@ -101,6 +154,8 @@ impl App {
             config,
             config_path,
             diagnostics,
+            hotkey,
+            gate,
             enabled: false,
             settings_open: false,
             startup_error: None,
@@ -150,28 +205,62 @@ impl App {
             // This is a defensive fallback; the menu interceptor handles the
             // actual repeated click synchronously inside the modal loop.
             settings::focus_existing();
-            return;
+            return; // no gate change: the dialog already suspended it
         }
 
         let was_enabled = self.enabled;
+        let previous_hotkey = self.config.hotkey; // what the OS currently holds
         self.settings_open = true;
+
+        // (1) Stop forwarding and invalidate every queued press BEFORE the nested loop.
+        self.gate.suspend();
+        // (2) Unregister so the capture control can see every key, including our own combo.
+        if let Err(error) = self.hotkey.apply(Hotkey::Disabled) {
+            // No message box: the gate already suppresses presses, so the only
+            // consequence would be the app's own combo being swallowed in capture.
+            self.diagnostics
+                .warn(format!("Could not suspend the shortcut: {error}"));
+        }
+
         // The native dialog runs a nested message loop, so stopping here guarantees no pulses.
         self.scheduler.stop();
         let result = settings::open(&self.config, &self.config_path, parent, &self.diagnostics);
         self.settings_open = false;
-        match result {
+
+        // (3) Re-register exactly once: the new value on Save, the previous value otherwise.
+        let registration = match &result {
             Ok(Some(config)) => {
-                self.config = config;
-                self.scheduler.set_config(config);
+                self.config = *config;
+                self.scheduler.set_config(*config);
                 self.diagnostics.info("Settings applied");
+                self.hotkey.apply(config.hotkey)
             }
             Ok(None) => {
                 self.diagnostics.info("Settings cancelled");
+                self.hotkey.apply(previous_hotkey)
             }
             Err(error) => {
                 self.diagnostics
                     .error(format!("Settings dialog failed: {error}"));
-                platform::show_error("Jiggler Settings", &error);
+                platform::show_error("Jiggler Settings", error);
+                self.hotkey.apply(previous_hotkey)
+            }
+        };
+        // (4) Resume only AFTER re-registration, so a press racing the new
+        //     registration is dropped by `suspended` rather than forwarded with a
+        //     stale epoch.
+        self.gate.resume();
+
+        if let Err(error) = registration {
+            if self.hotkey.is_running() {
+                // Log once and show exactly one warning box per failed attempt.
+                self.report_hotkey_failure(&error);
+            } else {
+                // The registration thread never started, and startup already
+                // showed the one allowed warning box. Repeating it on every
+                // Settings Save/Cancel would be pure noise.
+                self.diagnostics
+                    .warn(format!("Shortcut registration failed: {error}"));
             }
         }
 
@@ -181,6 +270,11 @@ impl App {
                 self.inject(pulse);
             }
         }
+    }
+
+    /// Report a failed (re-)registration through the single shared warning path.
+    fn report_hotkey_failure(&self, error: &str) {
+        report_registration_failure(&self.diagnostics, error);
     }
 
     /// Refresh icon, tooltip, and menu label; failures are logged rather than hidden.
@@ -254,10 +348,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    /// Process context-menu actions forwarded from the tray callback.
+    /// Process context-menu actions and global-shortcut presses.
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Menu(event) => self.handle_menu_event(event_loop, event),
+            UserEvent::Hotkey(token) => {
+                // Drop any token that is not the gate's current epoch. This is what
+                // makes a press queued while Settings was open harmless: `suspend`
+                // and `resume` both invalidate everything issued before them.
+                if self.gate.is_current(token) {
+                    self.toggle();
+                }
+            }
         }
     }
 

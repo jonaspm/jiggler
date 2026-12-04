@@ -1,4 +1,5 @@
 use jiggler::config::{Config, CONFIG_FILE_NAME};
+use jiggler::hotkey::Hotkey;
 use std::fs;
 use std::sync::{Arc, Barrier};
 use tempfile::tempdir;
@@ -10,6 +11,8 @@ fn defaults_match_approved_values() {
     assert_eq!(config.interval_ms, 1_000);
     assert_eq!(config.move_x, 2);
     assert_eq!(config.move_y, 2);
+    assert_eq!(config.hotkey, Hotkey::default());
+    assert_eq!(config.hotkey.format(), "Ctrl+Alt+J");
     assert!(config.validate().is_ok());
 }
 
@@ -21,16 +24,19 @@ fn accepts_inclusive_boundaries() {
             interval_ms: 100,
             move_x: 0,
             move_y: 100,
+            hotkey: Hotkey::default(),
         },
         Config {
             interval_ms: 300_000,
             move_x: 100,
             move_y: 0,
+            hotkey: Hotkey::default(),
         },
         Config {
             interval_ms: 1_000,
             move_x: 0,
             move_y: 0,
+            hotkey: Hotkey::default(),
         },
     ] {
         assert_eq!(
@@ -48,6 +54,7 @@ fn rejects_out_of_range_intervals() {
             interval_ms,
             move_x: 2,
             move_y: 2,
+            hotkey: Hotkey::default(),
         }
         .validate()
         .unwrap_err();
@@ -64,6 +71,7 @@ fn rejects_invalid_axis_magnitudes() {
             interval_ms: 1_000,
             move_x,
             move_y,
+            hotkey: Hotkey::default(),
         }
         .validate()
         .is_err());
@@ -96,6 +104,7 @@ fn loads_valid_config_without_rewriting() {
             interval_ms: 250,
             move_x: 3,
             move_y: 4,
+            hotkey: Hotkey::default(),
         }
     );
     assert!(loaded.warning.is_none());
@@ -153,6 +162,7 @@ fn save_creates_and_replaces_config() {
         interval_ms: 500,
         move_x: 1,
         move_y: 7,
+        hotkey: Hotkey::default(),
     };
     first.save_to(&path).unwrap();
     assert_eq!(jiggler::config::load_from(&path).config, first);
@@ -161,10 +171,11 @@ fn save_creates_and_replaces_config() {
         interval_ms: 2_000,
         move_x: 8,
         move_y: 1,
+        hotkey: Hotkey::default(),
     };
     second.save_to(&path).unwrap();
     assert_eq!(jiggler::config::load_from(&path).config, second);
-    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 3);
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 4);
 }
 
 /// Invalid values never reach disk, even if a caller bypasses UI validation.
@@ -176,6 +187,7 @@ fn save_rejects_invalid_config() {
         interval_ms: 1,
         move_x: 2,
         move_y: 2,
+        hotkey: Hotkey::default(),
     };
     assert!(invalid.save_to(&path).is_err());
     assert!(!path.exists());
@@ -230,6 +242,7 @@ fn concurrent_saves_leave_valid_config_without_temp_files() {
             interval_ms: 1_000 + index * 100,
             move_x: index as i32 + 1,
             move_y: 8 - index as i32,
+            hotkey: Hotkey::default(),
         })
         .collect();
 
@@ -264,4 +277,131 @@ fn concurrent_saves_leave_valid_config_without_temp_files() {
         .file_name()
         .to_string_lossy()
         .ends_with(".tmp")));
+}
+
+/// A file written before this feature must gain the default shortcut silently.
+#[test]
+fn missing_hotkey_key_uses_default() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"interval_ms = 1000\nmove_x = 2\nmove_y = 2\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+
+    assert_eq!(loaded.config.hotkey, Hotkey::default());
+    assert_eq!(loaded.config.hotkey.format(), "Ctrl+Alt+J");
+    assert!(loaded.warning.is_none());
+    assert_eq!(fs::read(&path).unwrap(), source);
+}
+
+/// `hotkey = ""` disables registration and survives a save/load round trip.
+#[test]
+fn disabled_hotkey_round_trips() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"interval_ms = 1000\nmove_x = 2\nmove_y = 2\nhotkey = \"\"\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+    assert_eq!(loaded.config.hotkey, Hotkey::Disabled);
+    assert!(loaded.warning.is_none());
+    assert_eq!(loaded.config.hotkey.registration(), None);
+
+    loaded.config.save_to(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("hotkey = \"\""), "unexpected text: {text}");
+    assert_eq!(
+        jiggler::config::load_from(&path).config.hotkey,
+        Hotkey::Disabled
+    );
+}
+
+/// A shortcut without a modifier falls back, warns, and preserves the file.
+#[test]
+fn invalid_hotkey_is_preserved_and_warned() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"interval_ms = 1000\nmove_x = 2\nmove_y = 2\nhotkey = \"J\"\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+
+    assert_eq!(loaded.config, Config::default());
+    let warning = loaded.warning.as_deref().unwrap();
+    assert!(
+        warning.contains("must include"),
+        "unexpected warning: {warning}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), source);
+}
+
+/// An unknown key name is rejected with the same preserve-and-warn behavior.
+#[test]
+fn unknown_hotkey_key_name_is_preserved_and_warned() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"interval_ms = 1000\nmove_x = 2\nmove_y = 2\nhotkey = \"Ctrl+Foo\"\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+
+    assert_eq!(loaded.config, Config::default());
+    assert!(loaded.warning.is_some());
+    assert_eq!(fs::read(&path).unwrap(), source);
+}
+
+/// A non-string `hotkey` is a TOML type error and must not overwrite the file.
+#[test]
+fn non_string_hotkey_is_preserved_and_warned() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"interval_ms = 1000\nmove_x = 2\nmove_y = 2\nhotkey = 5\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+
+    assert_eq!(loaded.config, Config::default());
+    assert!(loaded.warning.is_some());
+    assert_eq!(fs::read(&path).unwrap(), source);
+}
+
+/// Saving always writes canonical text, whatever spelling was loaded.
+#[test]
+fn save_writes_canonical_hotkey_text() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = "interval_ms = 1000\nmove_x = 2\nmove_y = 2\nhotkey = \"control+ alt +j\"\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+    assert!(loaded.warning.is_none());
+    assert_eq!(loaded.config.hotkey.format(), "Ctrl+Alt+J");
+
+    loaded.config.save_to(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("hotkey = \"Ctrl+Alt+J\""),
+        "unexpected text: {text}"
+    );
+}
+
+/// An out-of-table key built in code never reaches disk.
+#[test]
+fn save_rejects_invalid_hotkey() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let invalid = Config {
+        interval_ms: 1_000,
+        move_x: 2,
+        move_y: 2,
+        // VK_SNAPSHOT is deliberately absent from the supported key table.
+        hotkey: Hotkey::Bound {
+            modifiers: 2,
+            key: 0x2C,
+        },
+    };
+
+    assert!(invalid.save_to(&path).is_err());
+    assert!(!path.exists());
 }
