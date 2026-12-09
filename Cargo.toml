@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
 toml = { version = "=1.2.2", default-features = false, features = ["parse", "display", "serde"] }
 tray-icon = { version = "=0.26.1", default-features = false }
 windows-sys = { version = "=0.61.2", features = [
@@ -22,7 +23,15 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    # Required: in windows-sys 0.61.2 `ConnectNamedPipe` (Pipes) is cfg-gated
+    # behind this feature because of its OVERLAPPED parameter (verified by
+    # removing it: E0432 no `ConnectNamedPipe` in `Win32::System::Pipes`).
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

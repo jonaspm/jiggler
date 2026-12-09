@@ -5,12 +5,18 @@ use crate::diagnostics::Diagnostics;
 use crate::hotkey::Hotkey;
 use crate::hotkey_thread::{HotkeyController, HotkeyGate, HotkeyToken};
 use crate::input::{self, InjectionOutcome};
+use crate::ipc::{
+    self, config_json, decide_set_enabled, patch_from_json_value, read_log_tail, settings_set_data,
+    ConfigPersister, HotkeyApplier, IpcError, IpcJob, SetEnabledAction,
+};
 use crate::platform::{self, Instance};
 use crate::scheduler::{JiggleScheduler, Pulse};
 use crate::settings;
 use crate::tray::{self, TrayController};
+use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tray_icon::menu::MenuEvent;
@@ -28,6 +34,28 @@ enum UserEvent {
     Menu(MenuEvent),
     /// The registered global shortcut was pressed, stamped with a gate token.
     Hotkey(HotkeyToken),
+    /// An agent CLI request forwarded from the IPC pipe thread.
+    Ipc(IpcJob),
+}
+
+/// Production `ConfigPersister`: the existing atomic `save_to` (which itself
+/// validates), so CLI saves keep the unique-temp + `MoveFileExW` invariant.
+struct ProdPersister;
+
+impl ConfigPersister for ProdPersister {
+    fn save(&self, config: &Config, path: &std::path::Path) -> Result<(), String> {
+        config.save_to(path)
+    }
+}
+
+/// Production `HotkeyApplier`: the existing dedicated registration thread.
+/// No gate suspend/resume here (§6.2): the CLI path has no nested loop.
+struct ProdHotkeyApplier<'a>(&'a HotkeyController);
+
+impl HotkeyApplier for ProdHotkeyApplier<'_> {
+    fn apply(&self, hotkey: Hotkey) -> Result<(), String> {
+        self.0.apply(hotkey)
+    }
 }
 
 /// Build the single user-facing shortcut failure message.
@@ -59,7 +87,10 @@ pub fn run() -> Result<(), String> {
     fs::create_dir_all(&directory)
         .map_err(|error| format!("Could not create {}: {error}", directory.display()))?;
     let config_path = directory.join(CONFIG_FILE_NAME);
-    let diagnostics = Diagnostics::new(&directory.join("jiggler.log"));
+    // One shared logger: `App` owns it inside an `Arc` so the IPC server's
+    // log closure writes through the same interior-mutex state instead of
+    // racing a second handle on the same file.
+    let diagnostics = Arc::new(Diagnostics::new(&directory.join("jiggler.log")));
     diagnostics.info("Jiggler started; jiggling is OFF");
 
     let loaded = config::load_from(&config_path);
@@ -109,8 +140,41 @@ pub fn run() -> Result<(), String> {
         }
     };
 
-    let mut app = App::new(loaded.config, config_path, diagnostics, hotkey, gate);
+    // Preserve the startup-load warning for `status`/`diagnostics` (§5.1);
+    // it was already logged and message-boxed above exactly as before.
+    let config_warning = loaded.warning.clone();
+    let mut app = App::new(
+        loaded.config,
+        config_path,
+        diagnostics,
+        hotkey,
+        gate,
+        config_warning,
+    );
+
+    // Spawn the IPC server after `App` exists and before the loop runs, so
+    // early jobs queue in winit with valid fields. A spawn failure is logged
+    // and the tray runs without IPC — it must never block GUI startup (§2.3).
+    let ipc_proxy = event_loop.create_proxy();
+    let ipc_diagnostics = Arc::clone(&app.diagnostics);
+    let mut ipc_server = match ipc::IpcServer::spawn(
+        ipc_proxy,
+        Arc::new(UserEvent::Ipc),
+        Arc::clone(&app.ipc_busy),
+        Arc::new(move |message: String| ipc_diagnostics.error(message)),
+    ) {
+        Ok(server) => Some(server),
+        Err(error) => {
+            app.diagnostics
+                .error(format!("IPC server unavailable: {error}"));
+            None
+        }
+    };
+
     let loop_result = event_loop.run_app(&mut app);
+    if let Some(server) = ipc_server.take() {
+        server.shutdown();
+    }
     if let Err(error) = &loop_result {
         app.diagnostics.error(format!("Event loop failed: {error}"));
     }
@@ -127,7 +191,7 @@ struct App {
     tray: Option<TrayController>,
     config: Config,
     config_path: PathBuf,
-    diagnostics: Diagnostics,
+    diagnostics: Arc<Diagnostics>,
     scheduler: JiggleScheduler,
     /// Owner of the shortcut registration thread; dropped with `App`.
     hotkey: HotkeyController,
@@ -136,6 +200,13 @@ struct App {
     enabled: bool,
     settings_open: bool,
     startup_error: Option<String>,
+    /// Construction instant for `uptime_ms` in status/diagnostics (§5.1).
+    started_at: Instant,
+    /// Startup config-load warning, if any; `status` surfaces it verbatim.
+    config_warning: Option<String>,
+    /// Settings-modal pre-check shared with the IPC server (§2.4). Set
+    /// before `gate.suspend()` and cleared after `gate.resume()`.
+    ipc_busy: Arc<AtomicBool>,
 }
 
 impl App {
@@ -143,9 +214,10 @@ impl App {
     fn new(
         config: Config,
         config_path: PathBuf,
-        diagnostics: Diagnostics,
+        diagnostics: Arc<Diagnostics>,
         hotkey: HotkeyController,
         gate: Arc<HotkeyGate>,
+        config_warning: Option<String>,
     ) -> Self {
         Self {
             window: None,
@@ -159,6 +231,9 @@ impl App {
             enabled: false,
             settings_open: false,
             startup_error: None,
+            started_at: Instant::now(),
+            config_warning,
+            ipc_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -179,10 +254,17 @@ impl App {
         Ok(())
     }
 
-    /// Toggle runtime state, inject immediately when enabling, and refresh tray UI.
-    fn toggle(&mut self) {
-        self.enabled = !self.enabled;
-        if self.enabled {
+    /// Set runtime state, injecting immediately on a real enable and
+    /// refreshing tray UI. Idempotent: an unchanged target is a pure no-op
+    /// (no pulse, no scheduler touch, no tray refresh, no log) — this is
+    /// the single path shared by menu, hotkey, and CLI (§5.2).
+    /// Returns whether the state changed.
+    fn set_enabled(&mut self, target: bool) -> bool {
+        if self.enabled == target {
+            return false;
+        }
+        self.enabled = target;
+        if target {
             if let Some(pulse) = self.scheduler.start(Instant::now()) {
                 self.inject(pulse);
             }
@@ -190,11 +272,17 @@ impl App {
             self.scheduler.stop();
         }
         self.refresh_tray();
-        self.diagnostics.info(if self.enabled {
+        self.diagnostics.info(if target {
             "Jiggling turned ON"
         } else {
             "Jiggling turned OFF"
         });
+        true
+    }
+
+    /// Toggle runtime state via the shared `set_enabled` path.
+    fn toggle(&mut self) {
+        self.set_enabled(!self.enabled);
     }
 
     /// Pause for Settings, persist only on Save, then resume immediately if previously ON.
@@ -212,6 +300,9 @@ impl App {
         let previous_hotkey = self.config.hotkey; // what the OS currently holds
         self.settings_open = true;
 
+        // (0) Tell the IPC server we are busy BEFORE anything can queue a
+        // job into the nested loop; cleared after step (4) (§2.4).
+        self.ipc_busy.store(true, Ordering::Release);
         // (1) Stop forwarding and invalidate every queued press BEFORE the nested loop.
         self.gate.suspend();
         // (2) Unregister so the capture control can see every key, including our own combo.
@@ -250,6 +341,8 @@ impl App {
         //     registration is dropped by `suspended` rather than forwarded with a
         //     stale epoch.
         self.gate.resume();
+        // IPC forwards again only now that re-registration is done (§2.4).
+        self.ipc_busy.store(false, Ordering::Release);
 
         if let Err(error) = registration {
             if self.hotkey.is_running() {
@@ -297,6 +390,195 @@ impl App {
             Err(error) => self
                 .diagnostics
                 .error(format!("Mouse injection failed: {error}")),
+        }
+    }
+
+    /// Build the §5.1 status payload from live `App` state (never a file
+    /// re-read). `log_tail` requests the bounded tail for diagnostics.
+    fn status_data(&self, log_tail: Option<usize>) -> Value {
+        let next_deadline_ms = self.scheduler.next_deadline().map(|deadline| {
+            u64::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX)
+        });
+        let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut data = json!({
+            "running": true,
+            "enabled": self.enabled,
+            "config": config_json(&self.config),
+            "settings_open": self.settings_open,
+            "hotkey_thread_running": self.hotkey.is_running(),
+            "scheduler_running": self.scheduler.is_running(),
+            "next_deadline_ms": next_deadline_ms,
+            "uptime_ms": uptime_ms,
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "config_path": self.config_path.display().to_string(),
+            "log_path": self.diagnostics.path().display().to_string(),
+            "config_warning": self.config_warning,
+        });
+        if let Some(lines) = log_tail {
+            let tail = read_log_tail(self.diagnostics.path(), lines).unwrap_or_default();
+            data["log_tail"] = json!(tail);
+        }
+        data
+    }
+
+    /// Build the §6.1 `settings get` payload (subset of status fields).
+    fn settings_get_data(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "config": config_json(&self.config),
+            "config_path": self.config_path.display().to_string(),
+            "config_warning": self.config_warning,
+        })
+    }
+
+    /// Mirror the Settings Save/Cancel resume rule after a CLI set (§6.2
+    /// step 8): an immediate pulse only when the run was enabled.
+    fn resume_after_settings_set(&mut self, was_enabled: bool) {
+        if was_enabled {
+            if let Some(pulse) = self.scheduler.start(Instant::now()) {
+                self.inject(pulse);
+            }
+        } else {
+            self.scheduler.stop();
+        }
+    }
+
+    /// Execute one IPC job on the UI thread — the only place pipe-originated
+    /// state is touched (§2.4). Stale jobs (past deadline) and jobs arriving
+    /// while Settings is open are dropped/rejected without executing.
+    fn handle_ipc_request(&mut self, job: IpcJob) {
+        if Instant::now() > job.deadline {
+            // The client already timed out server-side; executing now would
+            // apply a mutation nobody is waiting for (§2.4 stale-job drop).
+            return;
+        }
+        let request = &job.request;
+        let id = request.id.clone();
+        // Fail closed on malformed wire args (reviewer finding 10): a
+        // present-but-non-bool `dry_run` must never silently become `false`
+        // and apply a mutation the caller meant to preview.
+        let dry_run = match request.args.get("dry_run") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                let response = ipc::IpcResponse::err(
+                    id,
+                    IpcError::new(
+                        "malformed_request",
+                        "Argument \"dry_run\" must be a boolean.",
+                    ),
+                );
+                let _ = job.reply_tx.send(response);
+                return;
+            }
+        };
+        let response = if self.settings_open {
+            // Defensive second gate behind the pipe thread's busy pre-check.
+            ipc::IpcResponse::err(
+                id,
+                IpcError::new("busy", "Settings dialog is open.").with_details(json!({
+                    "reason": "settings_open",
+                })),
+            )
+        } else {
+            match request.command.as_str() {
+                "status" => ipc::IpcResponse::ok(id, self.status_data(None)),
+                "diagnostics_live" => {
+                    let lines = request
+                        .args
+                        .get("log_tail_lines")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(100) as usize;
+                    ipc::IpcResponse::ok(id, self.status_data(Some(lines)))
+                }
+                "settings_get" => ipc::IpcResponse::ok(id, self.settings_get_data()),
+                "start" | "stop" | "toggle" => {
+                    let action = match request.command.as_str() {
+                        "start" => SetEnabledAction::Start,
+                        "stop" => SetEnabledAction::Stop,
+                        _ => SetEnabledAction::Toggle,
+                    };
+                    let (target, changed) = decide_set_enabled(self.enabled, action);
+                    if !dry_run {
+                        self.set_enabled(target);
+                    }
+                    ipc::IpcResponse::ok(id, json!({"enabled": target, "changed": changed}))
+                }
+                "settings_set" => self.handle_settings_set(id, &request.args, dry_run),
+                _ => ipc::IpcResponse::err(
+                    id,
+                    IpcError::new("unknown_command", "Unknown IPC command."),
+                ),
+            }
+        };
+        let _ = job.reply_tx.send(response);
+    }
+
+    /// `settings set` on the UI thread (§6.2): validate → save → apply →
+    /// register → resume pulse. The pure executor owns validate/save/register;
+    /// this handler owns `self.config`/scheduler/pulse, including the §6.3
+    /// partial case where registration failed after a successful persist.
+    fn handle_settings_set(&mut self, id: String, args: &Value, dry_run: bool) -> ipc::IpcResponse {
+        // A missing patch is a protocol error, never an implicit "{}" that
+        // would save-and-pulse for a caller that sent nothing (finding 10).
+        let Some(patch_value) = args.get("patch") else {
+            return ipc::IpcResponse::err(
+                id,
+                IpcError::new(
+                    "validation_error",
+                    "settings_set requires a \"patch\" object argument.",
+                )
+                .with_details(json!({"key": "patch"})),
+            );
+        };
+        let patch = match patch_from_json_value(patch_value) {
+            Ok(patch) => patch,
+            Err(error) => return ipc::IpcResponse::err(id, error),
+        };
+        let was_enabled = self.enabled;
+        let persister = ProdPersister;
+        let applier = ProdHotkeyApplier(&self.hotkey);
+        match ipc::execute_settings_set(
+            self.config,
+            &patch,
+            dry_run,
+            &persister,
+            &applier,
+            &self.config_path,
+        ) {
+            Ok(outcome) => {
+                if outcome.applied {
+                    self.config = outcome.config;
+                    self.scheduler.set_config(outcome.config);
+                    self.resume_after_settings_set(was_enabled);
+                }
+                ipc::IpcResponse::ok(id, settings_set_data(&outcome))
+            }
+            Err(failure) => {
+                let (error, partial) = *failure;
+                match partial {
+                    // Persisted + applied, registration failed (§6.3): log
+                    // only, never a message box from an agent-driven command.
+                    Some(outcome) => {
+                        self.diagnostics.warn(format!(
+                            "CLI settings hotkey registration failed: {}",
+                            error.message
+                        ));
+                        self.config = outcome.config;
+                        self.scheduler.set_config(outcome.config);
+                        self.resume_after_settings_set(was_enabled);
+                        ipc::IpcResponse::err_with_data(id, settings_set_data(&outcome), error)
+                    }
+                    None => ipc::IpcResponse::err(id, error),
+                }
+            }
         }
     }
 
@@ -360,6 +642,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.toggle();
                 }
             }
+            UserEvent::Ipc(job) => self.handle_ipc_request(job),
         }
     }
 

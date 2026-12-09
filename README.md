@@ -8,6 +8,17 @@ Supported platform: **Windows 10/11 x64**, built with stable Rust and the MSVC t
 
 ![Jiggler tray demo](assets/jiggler-demo.gif)
 
+## Features
+
+- **System tray control:** Toggle jiggling from the tray icon menu (**Turn On**/**Turn Off**, **Settings...**, **Quit**). The icon and tooltip reflect the current state, and the app always starts OFF.
+- **Configurable movement:** Set the pulse interval (`100..=300000` ms, default `1000`) and horizontal/vertical movement (`0..=100` px, default `2` px each) in Settings. Pulses alternate direction, so the pointer oscillates instead of steadily drifting.
+- **Global keyboard shortcut:** Toggle jiggling from anywhere with a configurable shortcut (default `Ctrl+Alt+J`). Capture a new combination with press-to-capture in Settings, or clear it to disable the shortcut entirely. Holding the shortcut down toggles only once.
+- **Persistent settings:** Settings are stored in `%LOCALAPPDATA%\Jiggler\config.toml` and saved atomically. A missing file uses defaults silently; an invalid or corrupt file is preserved untouched while defaults are used for that launch.
+- **Relative movement only:** Uses `SendInput` with `MOUSEEVENTF_MOVE` only — no clicks, scrolling, key presses, or absolute positioning.
+- **Safe scheduling:** Checks that the current input desktop is `Default` before every pulse, so locked/secure desktops are skipped safely. After system sleep, deadlines are re-anchored so no catch-up burst is emitted.
+- **Single portable binary:** One instance per interactive session, no installer, service, autostart entry, console window, elevation requirement, network access, or telemetry. The release executable statically links the C runtime.
+- **Resilient tray icon:** Recovers automatically after Explorer restarts, and errors are logged best-effort to `%LOCALAPPDATA%\Jiggler\jiggler.log` (capped at 1 MiB with one backup).
+
 ## Build
 
 Prerequisites:
@@ -91,6 +102,43 @@ Jiggler registers one global shortcut that toggles jiggling ON/OFF. The default 
 - A registered shortcut is consumed system-wide and holding it toggles exactly once.
 - If Windows refuses the registration, Jiggler logs the error, shows one warning, and keeps running; the tray menu still toggles jiggling.
 - A configuration file without a `hotkey` key uses `Ctrl+Alt+J` at runtime. The file is never rewritten on load, so the key only appears in it after you save Settings.
+
+## CLI (agents and scripts)
+
+The same `jiggler.exe` accepts subcommands when launched with arguments. Running with **no arguments is unchanged**: it starts the tray app (OFF) as before. There are no lifecycle commands — the CLI never launches or quits the tray.
+
+| Command | Meaning |
+| --- | --- |
+| `jiggler.exe status` | Enabled state + effective config + runtime info (pid, uptime, paths) |
+| `jiggler.exe start` | Turn jiggling ON (idempotent; immediate pulse only on a real change) |
+| `jiggler.exe stop` | Turn jiggling OFF (idempotent; never quits the tray) |
+| `jiggler.exe toggle` | Flip ON/OFF; returns the resulting state |
+| `jiggler.exe settings get` | The tray's effective config |
+| `jiggler.exe settings set [--interval-ms N] [--move-x N] [--move-y N] [--hotkey TEXT \| --no-hotkey] [--settings-json J \| --settings-file P \| --stdin] [--dry-run]` | Partial update merged onto the tray's current config, validated, persisted, then applied |
+| `jiggler.exe diagnostics [--lines N] [--require-running]` | Offline config/log diagnosis merged with live tray fields when reachable |
+| `jiggler.exe --version` | Print version JSON (no tray needed) |
+| `jiggler.exe --help` / `jiggler.exe <cmd> --help` | Human usage text |
+
+**The tray must be running** for every command except `diagnostics`, `--help`, and `--version`. State is owned by the running tray (via a session-local named pipe, `jiggler.ipc.v1`); the CLI never treats the config file as live truth while the tray is reachable. With the tray down, commands fail with exit 3 (`tray_not_running`) — start the tray app first. `diagnostics` works tray-down and labels file values (`file.config`) separately from live tray values (`tray.config`).
+
+Output is JSON-first: exactly one compact `jiggler.cli.v1` envelope. Success goes to **stdout**; errors go to **stderr** with stdout left empty:
+
+```json
+{"ok":true,"schema":"jiggler.cli.v1","command":"status","dry_run":false,"data":{"running":true,"enabled":false,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false}},"error":null}
+```
+
+Errors carry a stable machine `code` — branch on `code`, not on the human `message`. Exit codes: `0` ok, `1` internal/persist, `2` usage, `3` tray-not-running, `4` validation, `5` IPC/protocol, `6` busy (Settings dialog open), `7` partial failure (config saved and applied, but the OS shortcut registration failed; `data.persisted`/`data.hotkey_registered` report exactly what happened, and no warning box is shown for CLI-driven changes).
+
+Mutating commands apply by default; add `--dry-run` to validate and preview the would-be result without persisting, registering, or pulsing. `--human` swaps the envelope for one short text line (exit codes unchanged). `--timeout-ms N` bounds the whole IPC round trip (default `5000`, range `100..=60000`). For `settings set`, flags win over a JSON patch given via `--settings-json`, `--settings-file`, or `--stdin` (stdin is read only when `--stdin` is explicit, bounded at 64 KiB).
+
+```powershell
+jiggler.exe status
+jiggler.exe start
+jiggler.exe settings set --interval-ms 5000 --dry-run
+'{"move_x":3}' | jiggler.exe settings set --stdin
+jiggler.exe diagnostics --lines 5
+jiggler.exe status --human
+```
 
 ## Safety and behavior
 

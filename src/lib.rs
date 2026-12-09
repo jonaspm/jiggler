@@ -4,11 +4,13 @@
 //! scheduler code so its edge cases can be tested without moving the real pointer.
 
 pub mod app;
+pub mod cli;
 pub mod config;
 pub mod diagnostics;
 pub mod hotkey;
 pub mod hotkey_thread;
 pub mod input;
+pub mod ipc;
 pub mod platform;
 pub mod scheduler;
 pub mod settings;
