@@ -1,42 +1,26 @@
-//! Application lifecycle and Win32/winit event-loop integration.
+//! Application lifecycle and hand-rolled Win32 message-loop integration.
 
 use crate::config::{self, Config, CONFIG_FILE_NAME};
 use crate::diagnostics::Diagnostics;
 use crate::hotkey::Hotkey;
-use crate::hotkey_thread::{HotkeyController, HotkeyGate, HotkeyToken};
+use crate::hotkey_thread::{HotkeyController, HotkeyGate};
 use crate::input::{self, InjectionOutcome};
 use crate::ipc::{
     self, config_json, decide_set_enabled, patch_from_json_value, read_log_tail, settings_set_data,
     ConfigPersister, HotkeyApplier, IpcError, IpcJob, SetEnabledAction,
 };
+use crate::json::Json;
+use crate::msg_loop::{self, HwndSink, UiEvent, UiSink};
 use crate::platform::{self, Instance};
 use crate::scheduler::{JiggleScheduler, Pulse};
 use crate::settings;
-use crate::tray::{self, TrayController};
-use serde_json::{json, Value};
+use crate::tray::TrayController;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tray_icon::menu::MenuEvent;
 use windows_sys::Win32::Foundation::HWND;
-use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::platform::windows::WindowAttributesExtWindows;
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Window, WindowId};
-
-/// Events forwarded from tray-icon's process-wide menu callback and the hotkey thread.
-enum UserEvent {
-    /// A context-menu item was activated.
-    Menu(MenuEvent),
-    /// The registered global shortcut was pressed, stamped with a gate token.
-    Hotkey(HotkeyToken),
-    /// An agent CLI request forwarded from the IPC pipe thread.
-    Ipc(IpcJob),
-}
 
 /// Production `ConfigPersister`: the existing atomic `save_to` (which itself
 /// validates), so CLI saves keep the unique-temp + `MoveFileExW` invariant.
@@ -105,27 +89,39 @@ pub fn run() -> Result<(), String> {
         );
     }
 
-    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
-        Ok(event_loop) => event_loop,
+    // Hidden window first (design section 2.5 sequencing): the hotkey/IPC
+    // sinks post to it, so it must exist before either thread spawns.
+    let hwnd = match msg_loop::create_hidden_window() {
+        Ok(hwnd) => hwnd,
         Err(error) => {
-            let message = format!("Could not create Windows event loop: {error}");
-            diagnostics.error(&message);
-            return Err(message);
+            diagnostics.error(&error);
+            return Err(error);
         }
     };
-    let proxy = event_loop.create_proxy();
-    tray::forward_menu_events(
-        proxy.clone(),
-        UserEvent::Menu,
-        settings::intercept_menu_event,
-    );
+    // Concrete sink kept for shutdown-gate closing in msg_loop::run;
+    // worker spawns receive the trait-object clone.
+    let hw_sink = Arc::new(HwndSink::new(hwnd));
+    let sink: Arc<dyn UiSink> = hw_sink.clone();
 
-    // The gate and controller are created before the loop runs so a press that
-    // lands during startup is buffered by winit and delivered with a live epoch.
+    // Tray icon next; a failure here is fatal startup (message box in
+    // `main`), exactly like the old initialize() failure path.
+    let tray = match TrayController::new(hwnd) {
+        Ok(tray) => tray,
+        Err(error) => {
+            diagnostics.error(&error);
+            msg_loop::destroy_window(hwnd);
+            return Err(error);
+        }
+    };
+    diagnostics.info("Tray icon ready");
+
+    // The gate and controller are created before the loop runs so a press
+    // that lands during startup is buffered (Win32 queue + TLS queue) and
+    // delivered with a live epoch.
     let gate = Arc::new(HotkeyGate::new());
-    let hotkey = match HotkeyController::spawn(proxy, UserEvent::Hotkey, Arc::clone(&gate)) {
+    let hotkey = match HotkeyController::spawn(Arc::clone(&sink), Arc::clone(&gate)) {
         Ok(controller) => {
-            // Startup registration happens before `run_app`; one warning box on failure.
+            // Startup registration happens before the loop; one warning on failure.
             if let Err(error) = controller.apply(loaded.config.hotkey) {
                 report_registration_failure(&diagnostics, &error);
             }
@@ -150,16 +146,16 @@ pub fn run() -> Result<(), String> {
         hotkey,
         gate,
         config_warning,
+        hwnd,
+        tray,
     );
 
     // Spawn the IPC server after `App` exists and before the loop runs, so
-    // early jobs queue in winit with valid fields. A spawn failure is logged
+    // early jobs queue with valid fields. A spawn failure is logged
     // and the tray runs without IPC — it must never block GUI startup (§2.3).
-    let ipc_proxy = event_loop.create_proxy();
     let ipc_diagnostics = Arc::clone(&app.diagnostics);
     let mut ipc_server = match ipc::IpcServer::spawn(
-        ipc_proxy,
-        Arc::new(UserEvent::Ipc),
+        sink,
         Arc::clone(&app.ipc_busy),
         Arc::new(move |message: String| ipc_diagnostics.error(message)),
     ) {
@@ -171,23 +167,24 @@ pub fn run() -> Result<(), String> {
         }
     };
 
-    let loop_result = event_loop.run_app(&mut app);
+    let loop_result = msg_loop::run(&mut app, hwnd, &hw_sink);
     if let Some(server) = ipc_server.take() {
         server.shutdown();
     }
     if let Err(error) = &loop_result {
-        app.diagnostics.error(format!("Event loop failed: {error}"));
+        app.diagnostics
+            .error(format!("Message loop failed: {error}"));
     }
     app.diagnostics.info("Jiggler stopped");
-    if let Some(error) = app.startup_error.take() {
-        return Err(error);
-    }
-    loop_result.map_err(|error| format!("Windows event loop failed: {error}"))
+    loop_result
 }
 
 /// Owns all runtime state on the Windows UI thread.
-struct App {
-    window: Option<Window>,
+pub(crate) struct App {
+    /// Hidden owner window (created before `App`); dialog parent handle.
+    hwnd: HWND,
+    /// `Some` from construction until msg_loop cleanup explicitly removes
+    /// it (NIM_DELETE before DestroyWindow; see `remove_tray`).
     tray: Option<TrayController>,
     config: Config,
     config_path: PathBuf,
@@ -199,7 +196,6 @@ struct App {
     gate: Arc<HotkeyGate>,
     enabled: bool,
     settings_open: bool,
-    startup_error: Option<String>,
     /// Construction instant for `uptime_ms` in status/diagnostics (§5.1).
     started_at: Instant,
     /// Startup config-load warning, if any; `status` surfaces it verbatim.
@@ -211,6 +207,9 @@ struct App {
 
 impl App {
     /// Construct the initial OFF state; no pulse is scheduled at launch.
+    /// (Eight startup-wiring parameters, each used exactly once; a struct
+    /// would only obscure the `run()` sequencing.)
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: Config,
         config_path: PathBuf,
@@ -218,10 +217,12 @@ impl App {
         hotkey: HotkeyController,
         gate: Arc<HotkeyGate>,
         config_warning: Option<String>,
+        hwnd: HWND,
+        tray: TrayController,
     ) -> Self {
         Self {
-            window: None,
-            tray: None,
+            hwnd,
+            tray: Some(tray),
             scheduler: JiggleScheduler::new(config),
             config,
             config_path,
@@ -230,28 +231,10 @@ impl App {
             gate,
             enabled: false,
             settings_open: false,
-            startup_error: None,
             started_at: Instant::now(),
             config_warning,
             ipc_busy: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    /// Create the hidden owner window and tray icon once the event loop is live.
-    fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let window = event_loop
-            .create_window(
-                Window::default_attributes()
-                    .with_title("Jiggler")
-                    .with_visible(false)
-                    .with_skip_taskbar(true),
-            )
-            .map_err(|error| format!("Could not create hidden application window: {error}"))?;
-        let tray = TrayController::new()?;
-        self.window = Some(window);
-        self.tray = Some(tray);
-        self.diagnostics.info("Tray icon ready");
-        Ok(())
     }
 
     /// Set runtime state, injecting immediately on a real enable and
@@ -289,7 +272,7 @@ impl App {
     fn open_settings(&mut self) {
         let parent = self.parent_hwnd();
         if self.settings_open {
-            // Tray events are normally buffered by winit during this callback.
+            // Tray events are normally queued during the modal loop.
             // This is a defensive fallback; the menu interceptor handles the
             // actual repeated click synchronously inside the modal loop.
             settings::focus_existing();
@@ -357,7 +340,9 @@ impl App {
             }
         }
 
-        if was_enabled {
+        // WM_QUIT consumed by the nested pump (design section 2.4): the
+        // process is exiting, so the resume pulse must not fire.
+        if was_enabled && !msg_loop::quit_requested() {
             // Both Save and Cancel resume an already-enabled run with an immediate pulse.
             if let Some(pulse) = self.scheduler.start(Instant::now()) {
                 self.inject(pulse);
@@ -368,6 +353,13 @@ impl App {
     /// Report a failed (re-)registration through the single shared warning path.
     fn report_hotkey_failure(&self, error: &str) {
         report_registration_failure(&self.diagnostics, error);
+    }
+
+    /// Remove the tray icon NOW (drop runs NIM_DELETE against the still-
+    /// alive hidden HWND). Called by msg_loop cleanup before DestroyWindow;
+    /// `refresh_tray` afterwards is a no-op (field is None).
+    pub(crate) fn remove_tray(&mut self) {
+        drop(self.tray.take());
     }
 
     /// Refresh icon, tooltip, and menu label; failures are logged rather than hidden.
@@ -395,7 +387,7 @@ impl App {
 
     /// Build the §5.1 status payload from live `App` state (never a file
     /// re-read). `log_tail` requests the bounded tail for diagnostics.
-    fn status_data(&self, log_tail: Option<usize>) -> Value {
+    fn status_data(&self, log_tail: Option<usize>) -> Json {
         let next_deadline_ms = self.scheduler.next_deadline().map(|deadline| {
             u64::try_from(
                 deadline
@@ -405,36 +397,57 @@ impl App {
             .unwrap_or(u64::MAX)
         });
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let mut data = json!({
-            "running": true,
-            "enabled": self.enabled,
-            "config": config_json(&self.config),
-            "settings_open": self.settings_open,
-            "hotkey_thread_running": self.hotkey.is_running(),
-            "scheduler_running": self.scheduler.is_running(),
-            "next_deadline_ms": next_deadline_ms,
-            "uptime_ms": uptime_ms,
-            "pid": std::process::id(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "config_path": self.config_path.display().to_string(),
-            "log_path": self.diagnostics.path().display().to_string(),
-            "config_warning": self.config_warning,
-        });
+        let mut data = Json::obj(vec![
+            ("running".to_owned(), Json::from(true)),
+            ("enabled".to_owned(), Json::from(self.enabled)),
+            ("config".to_owned(), config_json(&self.config)),
+            ("settings_open".to_owned(), Json::from(self.settings_open)),
+            (
+                "hotkey_thread_running".to_owned(),
+                Json::from(self.hotkey.is_running()),
+            ),
+            (
+                "scheduler_running".to_owned(),
+                Json::from(self.scheduler.is_running()),
+            ),
+            ("next_deadline_ms".to_owned(), Json::from(next_deadline_ms)),
+            ("uptime_ms".to_owned(), Json::from(uptime_ms)),
+            ("pid".to_owned(), Json::from(std::process::id())),
+            ("version".to_owned(), Json::from(env!("CARGO_PKG_VERSION"))),
+            (
+                "config_path".to_owned(),
+                Json::from(self.config_path.display().to_string()),
+            ),
+            (
+                "log_path".to_owned(),
+                Json::from(self.diagnostics.path().display().to_string()),
+            ),
+            (
+                "config_warning".to_owned(),
+                Json::from(self.config_warning.clone()),
+            ),
+        ]);
         if let Some(lines) = log_tail {
             let tail = read_log_tail(self.diagnostics.path(), lines).unwrap_or_default();
-            data["log_tail"] = json!(tail);
+            data["log_tail"] = Json::from(tail);
         }
         data
     }
 
     /// Build the §6.1 `settings get` payload (subset of status fields).
-    fn settings_get_data(&self) -> Value {
-        json!({
-            "enabled": self.enabled,
-            "config": config_json(&self.config),
-            "config_path": self.config_path.display().to_string(),
-            "config_warning": self.config_warning,
-        })
+    fn settings_get_data(&self) -> Json {
+        Json::obj(vec![
+            ("enabled".to_owned(), Json::from(self.enabled)),
+            ("config".to_owned(), config_json(&self.config)),
+            (
+                "config_path".to_owned(),
+                Json::from(self.config_path.display().to_string()),
+            ),
+            (
+                "config_warning".to_owned(),
+                Json::from(self.config_warning.clone()),
+            ),
+        ])
     }
 
     /// Mirror the Settings Save/Cancel resume rule after a CLI set (§6.2
@@ -465,7 +478,7 @@ impl App {
         // and apply a mutation the caller meant to preview.
         let dry_run = match request.args.get("dry_run") {
             None => false,
-            Some(Value::Bool(value)) => *value,
+            Some(Json::Bool(value)) => *value,
             Some(_) => {
                 let response = ipc::IpcResponse::err(
                     id,
@@ -482,9 +495,10 @@ impl App {
             // Defensive second gate behind the pipe thread's busy pre-check.
             ipc::IpcResponse::err(
                 id,
-                IpcError::new("busy", "Settings dialog is open.").with_details(json!({
-                    "reason": "settings_open",
-                })),
+                IpcError::new("busy", "Settings dialog is open.").with_details(Json::obj(vec![(
+                    "reason".to_owned(),
+                    Json::from("settings_open"),
+                )])),
             )
         } else {
             match request.command.as_str() {
@@ -493,7 +507,7 @@ impl App {
                     let lines = request
                         .args
                         .get("log_tail_lines")
-                        .and_then(Value::as_u64)
+                        .and_then(Json::as_u64)
                         .unwrap_or(0)
                         .min(100) as usize;
                     ipc::IpcResponse::ok(id, self.status_data(Some(lines)))
@@ -509,7 +523,13 @@ impl App {
                     if !dry_run {
                         self.set_enabled(target);
                     }
-                    ipc::IpcResponse::ok(id, json!({"enabled": target, "changed": changed}))
+                    ipc::IpcResponse::ok(
+                        id,
+                        Json::obj(vec![
+                            ("enabled".to_owned(), Json::from(target)),
+                            ("changed".to_owned(), Json::from(changed)),
+                        ]),
+                    )
                 }
                 "settings_set" => self.handle_settings_set(id, &request.args, dry_run),
                 _ => ipc::IpcResponse::err(
@@ -525,7 +545,7 @@ impl App {
     /// register → resume pulse. The pure executor owns validate/save/register;
     /// this handler owns `self.config`/scheduler/pulse, including the §6.3
     /// partial case where registration failed after a successful persist.
-    fn handle_settings_set(&mut self, id: String, args: &Value, dry_run: bool) -> ipc::IpcResponse {
+    fn handle_settings_set(&mut self, id: String, args: &Json, dry_run: bool) -> ipc::IpcResponse {
         // A missing patch is a protocol error, never an implicit "{}" that
         // would save-and-pulse for a caller that sent nothing (finding 10).
         let Some(patch_value) = args.get("patch") else {
@@ -535,7 +555,7 @@ impl App {
                     "validation_error",
                     "settings_set requires a \"patch\" object argument.",
                 )
-                .with_details(json!({"key": "patch"})),
+                .with_details(Json::obj(vec![("key".to_owned(), Json::from("patch"))])),
             );
         };
         let patch = match patch_from_json_value(patch_value) {
@@ -584,93 +604,61 @@ impl App {
 
     /// Return the hidden window's HWND for dialog ownership.
     fn parent_hwnd(&self) -> HWND {
-        let Some(window) = &self.window else {
-            return std::ptr::null_mut();
-        };
-        let Ok(handle) = window.window_handle() else {
-            return std::ptr::null_mut();
-        };
-        match handle.as_raw() {
-            RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
-            _ => std::ptr::null_mut(),
-        }
+        self.hwnd
     }
 
-    /// Route one tray menu event to the matching application action.
-    fn handle_menu_event(&mut self, event_loop: &ActiveEventLoop, event: MenuEvent) {
-        let Some(ids) = self.tray.as_ref().map(TrayController::ids).cloned() else {
-            return;
-        };
-        if event.id == ids.toggle {
-            self.toggle();
-        } else if event.id == ids.settings {
-            self.open_settings();
-        } else if event.id == ids.quit {
-            self.scheduler.stop();
-            self.diagnostics.info("Quit requested");
-            event_loop.exit();
-        }
-    }
-
-    /// Record an initialization failure and leave the loop cleanly for user-facing reporting.
-    fn fail_startup(&mut self, event_loop: &ActiveEventLoop, error: String) {
-        self.diagnostics.error(&error);
-        self.startup_error = Some(error);
-        event_loop.exit();
-    }
-}
-
-impl ApplicationHandler<UserEvent> for App {
-    /// Create platform objects inside the running event loop, as required by winit/tray-icon.
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_none() {
-            if let Err(error) = self.initialize(event_loop) {
-                self.fail_startup(event_loop, error);
+    /// Route one tray menu action to the matching application action.
+    /// Returns true when the application should quit.
+    fn handle_menu_event(&mut self, action: crate::tray::MenuAction) -> bool {
+        match action {
+            crate::tray::MenuAction::Toggle => {
+                self.toggle();
+                false
+            }
+            crate::tray::MenuAction::Settings => {
+                self.open_settings();
+                false
+            }
+            crate::tray::MenuAction::Quit => {
+                self.scheduler.stop();
+                self.diagnostics.info("Quit requested");
+                true
             }
         }
     }
 
-    /// Process context-menu actions and global-shortcut presses.
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    /// Apply one queued UI event (main-loop FIFO dispatch). Returns true
+    /// when the loop should exit after this event.
+    pub(crate) fn apply_event(&mut self, event: UiEvent) -> bool {
         match event {
-            UserEvent::Menu(event) => self.handle_menu_event(event_loop, event),
-            UserEvent::Hotkey(token) => {
-                // Drop any token that is not the gate's current epoch. This is what
-                // makes a press queued while Settings was open harmless: `suspend`
-                // and `resume` both invalidate everything issued before them.
+            UiEvent::Menu(event) => self.handle_menu_event(event),
+            UiEvent::Hotkey(token) => {
+                // Drop any token that is not the gate's current epoch. This
+                // is what makes a press queued while Settings was open
+                // harmless: `suspend` and `resume` both invalidate
+                // everything issued before them.
                 if self.gate.is_current(token) {
                     self.toggle();
                 }
+                false
             }
-            UserEvent::Ipc(job) => self.handle_ipc_request(job),
+            UiEvent::Ipc(job) => {
+                self.handle_ipc_request(*job);
+                false
+            }
         }
     }
 
-    /// Treat a hidden-window close as an application quit.
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        let is_our_window = self
-            .window
-            .as_ref()
-            .is_some_and(|window| window.id() == window_id);
-        if is_our_window && matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
-            self.scheduler.stop();
-            event_loop.exit();
-        }
+    /// Next scheduler deadline for timer arming (None = sleep on input).
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.scheduler.next_deadline()
     }
 
-    /// Drive the monotonic scheduler and sleep until the next deadline when enabled.
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    /// Post-event scheduler poll: inject at most one due pulse (the
+    /// scheduler itself re-anchors; never a catch-up burst).
+    pub(crate) fn poll_scheduler(&mut self) {
         if let Some(pulse) = self.scheduler.poll(Instant::now()) {
             self.inject(pulse);
         }
-        event_loop.set_control_flow(match self.scheduler.next_deadline() {
-            Some(deadline) => ControlFlow::WaitUntil(deadline),
-            None => ControlFlow::Wait,
-        });
     }
 }

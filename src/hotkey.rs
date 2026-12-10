@@ -3,7 +3,6 @@
 //! This module is intentionally free of Win32 calls (only `const` virtual-key and
 //! modifier values are imported) so every rule is unit-testable without a keyboard.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_0, VK_A, VK_ADD,
     VK_BACK, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
@@ -11,9 +10,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_NEXT, VK_NUMPAD0, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
     VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
-
-/// Canonical text of the approved default shortcut.
-pub const DEFAULT_HOTKEY_TEXT: &str = "Ctrl+Alt+J";
 
 /// Mask of every modifier bit this app accepts (excludes `MOD_NOREPEAT`).
 pub const MODIFIER_MASK: u32 = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
@@ -463,22 +459,6 @@ fn modifier_name(bit: u32) -> &'static str {
         .unwrap_or("modifier")
 }
 
-impl Serialize for Hotkey {
-    /// Always writes canonical text (`""` when disabled).
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.format())
-    }
-}
-
-impl<'de> Deserialize<'de> for Hotkey {
-    /// Reads a string and validates it; a bad value is a serde error so
-    /// `config::load_from` falls back to defaults, warns, and preserves the file.
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Hotkey::parse(&text).map_err(serde::de::Error::custom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,7 +473,6 @@ mod tests {
     #[test]
     fn default_is_ctrl_alt_j() {
         assert_eq!(Hotkey::default().format(), "Ctrl+Alt+J");
-        assert_eq!(DEFAULT_HOTKEY_TEXT, "Ctrl+Alt+J");
         assert_eq!(
             Hotkey::default().registration(),
             Some((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4A))
@@ -735,35 +714,57 @@ mod tests {
         assert_eq!(MODIFIER_MASK & MOD_NOREPEAT, 0);
     }
 
-    /// Serialization always writes canonical text, including the disabled form.
+    /// Format/parse round-trips: canonical text is a fixed point, and the
+    /// disabled form (`""`) round-trips distinctly from any bound combo.
     #[test]
-    fn serialize_writes_canonical_text() {
-        let text = toml::to_string(&Config::default()).unwrap();
-        assert!(
-            text.ends_with("hotkey = \"Ctrl+Alt+J\"\n"),
-            "unexpected text: {text:?}"
-        );
+    fn format_parse_round_trips() {
+        for text in ["Ctrl+Alt+J", "Ctrl+Shift+F5", "Win+0"] {
+            let hotkey = Hotkey::parse(text).unwrap();
+            assert_eq!(hotkey.format(), text);
+            assert_eq!(Hotkey::parse(&hotkey.format()).unwrap(), hotkey);
+        }
+        let disabled = Hotkey::parse("").unwrap();
+        assert_eq!(disabled, Hotkey::Disabled);
+        assert_eq!(disabled.format(), "");
+        assert_eq!(Hotkey::parse(&disabled.format()).unwrap(), disabled);
+    }
 
+    /// Every Config encodes and parses back to itself (hand-parser property,
+    /// replacing the old serde round-trip), including the disabled form.
+    #[test]
+    fn config_text_round_trips_every_config() {
+        use crate::config::{encode_config, parse_config_text};
+        for config in [
+            Config::default(),
+            Config {
+                interval_ms: 250,
+                move_x: 0,
+                move_y: 100,
+                hotkey: Hotkey::Disabled,
+            },
+        ] {
+            let text = encode_config(&config);
+            assert_eq!(parse_config_text(&text).unwrap(), config);
+        }
+        let text = encode_config(&Config::default());
+        assert!(text.ends_with("hotkey = \"Ctrl+Alt+J\"\n"), "{text:?}");
         let disabled = Config {
             hotkey: Hotkey::Disabled,
             ..Config::default()
         };
-        let text = toml::to_string(&disabled).unwrap();
-        assert!(
-            text.ends_with("hotkey = \"\"\n"),
-            "unexpected text: {text:?}"
-        );
+        assert!(encode_config(&disabled).ends_with("hotkey = \"\"\n"));
     }
 
-    /// A rejected shortcut becomes a serde error so `load_from` falls back safely.
+    /// A rejected shortcut is a parse error so `load_from` falls back safely.
     #[test]
-    fn deserialize_rejects_bad_text() {
-        let error = toml::from_str::<Config>("hotkey = \"J\"").unwrap_err();
-        assert!(
-            error.to_string().contains("must include"),
-            "unexpected error: {error}"
+    fn parse_rejects_bad_text() {
+        let error = Hotkey::parse("J").unwrap_err();
+        assert!(error.contains("must include"), "unexpected error: {error}");
+        assert_eq!(
+            crate::config::parse_config_text("hotkey = \"J\"\n").unwrap_err(),
+            error
         );
-        assert!(toml::from_str::<Config>("hotkey = \"Ctrl+Alt+J\"").is_ok());
-        assert!(toml::from_str::<Config>("hotkey = \"\"").is_ok());
+        assert!(crate::config::parse_config_text("hotkey = \"Ctrl+Alt+J\"\n").is_ok());
+        assert!(crate::config::parse_config_text("hotkey = \"\"\n").is_ok());
     }
 }

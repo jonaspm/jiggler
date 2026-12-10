@@ -17,6 +17,12 @@ const DUPLICATE_WINDOW: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 struct LogState {
     file: Option<File>,
+    /// Running byte count of the active log file, maintained on every
+    /// write (and re-synced from metadata only when the handle is
+    /// (re)opened or rotated). The hot path used to `fs::metadata` per
+    /// line; the count is exact for writes through this handle, which is
+    /// the only writer.
+    bytes: u64,
     last_message: Option<String>,
     last_message_at: Option<Instant>,
     suppressed: u64,
@@ -43,10 +49,16 @@ impl Diagnostics {
 
     /// Construct a logger with explicit limits for focused rotation/coalescing tests.
     fn with_limits(path: &Path, max_bytes: u64, duplicate_window: Duration) -> Self {
+        // Seed the running byte count once from the existing file (0 when
+        // it does not exist yet); never re-stat per line afterwards.
+        let bytes = fs::metadata(path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
         Self {
             path: path.to_owned(),
             state: Mutex::new(LogState {
                 file: open_log(path).ok(),
+                bytes,
                 last_message: None,
                 last_message_at: None,
                 suppressed: 0,
@@ -110,24 +122,36 @@ impl Diagnostics {
     }
 
     /// Write one bounded line, rotating before the active log would exceed its cap.
+    ///
+    /// The line is borrowed as-is on the normal path (no clone); an owned
+    /// truncated copy is built only when a single line exceeds the cap.
+    /// Size checks use the running `state.bytes` count, not a fresh stat
+    /// per line. Writes stay unbuffered (`write_all` direct to the file):
+    /// crash diagnostics must reach disk, so there is deliberately no
+    /// `BufWriter` here.
     fn write_line(&self, state: &mut LogState, line: &str) -> io::Result<()> {
-        let mut line = line.to_owned();
-        if line.len() as u64 > self.max_bytes {
+        let truncated: Option<String> = if line.len() as u64 > self.max_bytes {
+            let mut owned = line.to_owned();
             let mut end = (self.max_bytes - 1) as usize;
-            while !line.is_char_boundary(end) {
+            while !owned.is_char_boundary(end) {
                 end -= 1;
             }
-            line.truncate(end);
-            line.push('\n');
-        }
+            owned.truncate(end);
+            owned.push('\n');
+            Some(owned)
+        } else {
+            None
+        };
+        let text = truncated.as_deref().unwrap_or(line);
 
         if state.file.is_none() {
             state.file = Some(open_log(&self.path)?);
+            // Re-synced once per (re)open, never per line.
+            state.bytes = fs::metadata(&self.path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
         }
-        let current_length = fs::metadata(&self.path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-        if current_length.saturating_add(line.len() as u64) > self.max_bytes {
+        if state.bytes.saturating_add(text.len() as u64) > self.max_bytes {
             self.rotate(state)?;
         }
 
@@ -135,7 +159,9 @@ impl Diagnostics {
             .file
             .as_mut()
             .ok_or_else(|| io::Error::other("log file is unavailable"))?
-            .write_all(line.as_bytes())
+            .write_all(text.as_bytes())?;
+        state.bytes = state.bytes.saturating_add(text.len() as u64);
+        Ok(())
     }
 
     /// Keep one backup, closing the active handle before Windows rename/truncate.
@@ -151,6 +177,11 @@ impl Diagnostics {
                 .open(&self.path);
         }
         state.file = Some(open_log(&self.path)?);
+        // The rotated/truncated active file starts (near) empty; measure
+        // once here rather than trusting arithmetic across the rename.
+        state.bytes = fs::metadata(&self.path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
         Ok(())
     }
 

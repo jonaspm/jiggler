@@ -670,3 +670,9 @@ jiggler.exe --version       print version JSON (no tray needed)
 Global flags: --json (default) | --human   --dry-run (mutating cmds)   --timeout-ms N (default 5000)
 Exit codes: 0 ok · 1 internal · 2 usage · 3 tray-not-running · 4 validation · 5 ipc · 6 busy · 7 partial-failure
 ```
+
+---
+
+## Errata — resource untangle (2026-12)
+
+Deliberate, PM-approved change recording: nested-object key order now follows this document's spec order (insertion order — e.g. `config` objects emit `interval_ms, move_x, move_y, hotkey, hotkey_disabled`) instead of the de facto byte order produced by serde_json's BTree-sorted `Map` at HEAD (`a7333dc`). Top-level envelope field order and all wire/command fields are unchanged; JSON objects are unordered by definition, and consumers must branch on `code`/keys, never on nested byte order. No other schema, exit-code, or semantics errata: wire shapes, envelope fixtures, and partial-failure behavior remain as specified above.

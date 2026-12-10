@@ -88,7 +88,7 @@ move_y = 2
 hotkey = "Ctrl+Alt+J"
 ```
 
-A missing file uses defaults silently. Invalid or corrupt configuration is **not overwritten**: Jiggler preserves the original file, shows a warning, and uses defaults for that launch. Saving valid settings atomically replaces the file.
+A missing file uses defaults silently. Invalid or corrupt configuration is **not overwritten**: Jiggler preserves the original file, shows a warning, and uses defaults for that launch. Saving valid settings atomically replaces the file. The file format is a strict four-key subset (`interval_ms`, `move_x`, `move_y`, `hotkey`, with `#` comments allowed). Common TOML spellings still load (underscore digit separators like `1_000`, a leading `+` on integers, `#` comments with or without a preceding space). Forms that are **no longer accepted** (treated as corrupt: warning + defaults, file preserved): unknown or duplicated keys (previously silently ignored), `[section]` headers, a leading byte-order mark, floats, and quoted numbers.
 
 ## Keyboard shortcut
 
@@ -147,7 +147,7 @@ jiggler.exe status --human
 - Checks that the current input desktop is named `Default` before every injection. Locked/secure desktops are skipped safely and retried on later pulses.
 - Uses a monotonic scheduler. After system sleep it emits at most one due pulse, never a catch-up burst.
 - Logs fatal, injection, tray, and configuration errors best-effort to `%LOCALAPPDATA%\Jiggler\jiggler.log`. The active log is capped at 1 MiB with one `.1` backup; identical messages are coalesced for 60 seconds.
-- Uses `tray-icon`'s Windows `TaskbarCreated` handling to recover the icon after Explorer restarts.
+- Recovers the tray icon after Explorer restarts via the Windows `TaskbarCreated` broadcast to its hidden top-level window (raw `Shell_NotifyIconW`, no tray GUID).
 
 ## Limitations
 
