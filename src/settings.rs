@@ -6,7 +6,6 @@ use crate::hotkey::Hotkey;
 use crate::platform::to_wide;
 use std::cell::Cell;
 use std::path::Path;
-use tray_icon::menu::MenuEvent;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetStockObject, GetSysColorBrush, SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HDC,
@@ -209,10 +208,11 @@ pub(crate) fn open(
 
 /// Handle repeated Settings clicks synchronously while the modal loop is running.
 ///
-/// Tray callbacks run on this UI thread. Intercepting here prevents winit from
-/// buffering a second Settings event until after the first dialog closes.
-pub(crate) fn intercept_menu_event(event: &MenuEvent) -> bool {
-    if event.id.as_ref() != "settings" {
+/// The tray menu runs on this UI thread (wndproc). Intercepting here
+/// prevents a second Settings event from queueing until after the first
+/// dialog closes.
+pub(crate) fn intercept_menu_action(action: crate::tray::MenuAction) -> bool {
+    if action != crate::tray::MenuAction::Settings {
         return false;
     }
     let hwnd = SETTINGS_HWND.with(|cell| cell.get());
@@ -633,6 +633,11 @@ fn pump_messages(hwnd: HWND) -> Result<(), String> {
             ));
         }
         if result == 0 {
+            // Design section 2.4: this nested pump consumed WM_QUIT, which
+            // would otherwise vanish from the queue. Record it so the main
+            // loop exits after the dialog epilogue (and skips the resume
+            // pulse) instead of hanging forever.
+            crate::msg_loop::note_quit();
             return Ok(());
         }
 
@@ -857,7 +862,6 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use tempfile::tempdir;
-    use tray_icon::menu::MenuId;
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, DLGC_WANTALLKEYS};
@@ -972,7 +976,7 @@ mod tests {
         }
     }
 
-    /// Repeated Settings clicks are intercepted before winit can buffer them.
+    /// Repeated Settings clicks are intercepted before the queue can buffer them.
     #[test]
     fn open_settings_window_is_tracked_and_intercepts_repeated_clicks() {
         let directory = tempdir().unwrap();
@@ -990,18 +994,13 @@ mod tests {
         SETTINGS_PARENT.with(|cell| cell.set(std::ptr::null_mut()));
 
         let focused = focus_existing();
-        let settings_intercepted = intercept_menu_event(&MenuEvent {
-            id: MenuId::new("settings"),
-        });
-        let toggle_intercepted = intercept_menu_event(&MenuEvent {
-            id: MenuId::new("toggle"),
-        });
+        let settings_intercepted = intercept_menu_action(crate::tray::MenuAction::Settings);
+        let toggle_intercepted = intercept_menu_action(crate::tray::MenuAction::Toggle);
 
         unsafe { DestroyWindow(hwnd) };
         let focused_after_close = focus_existing();
-        let settings_intercepted_after_close = intercept_menu_event(&MenuEvent {
-            id: MenuId::new("settings"),
-        });
+        let settings_intercepted_after_close =
+            intercept_menu_action(crate::tray::MenuAction::Settings);
 
         assert!(focused);
         assert!(settings_intercepted);

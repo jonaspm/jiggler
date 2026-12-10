@@ -3,21 +3,18 @@
 //!
 //! Wire format: one `[u32 LE len][UTF-8 JSON]` frame per direction per
 //! connection (`jiggler.ipc.v1`). The pipe thread never touches `App` state:
-//! it forwards an [`IpcJob`] to the winit UI thread and waits on an mpsc
+//! it forwards an [`IpcJob`] to the UI thread and waits on an mpsc
 //! reply, so every mutation still happens on the UI thread exactly like the
 //! tray-menu and hotkey paths.
 
 use crate::config::Config;
 use crate::hotkey::Hotkey;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use crate::json::Json;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::windows::io::FromRawHandle;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Instant;
 
 /// Wire schema emitted and required on every pipe message.
 pub const IPC_SCHEMA: &str = "jiggler.ipc.v1";
@@ -40,27 +37,20 @@ pub const KNOWN_WIRE_COMMANDS: [&str; 7] = [
     "diagnostics_live",
 ];
 
-/// `PIPE_ACCESS_DUPLEX` (0x3). windows-sys 0.61 does not expose a named
-/// constant for the open-mode access mask, so the documented value is used.
-const PIPE_ACCESS_DUPLEX: u32 = 0x3;
-/// `ERROR_PIPE_CONNECTED`: `ConnectNamedPipe` may report this when a client
-/// connected between `CreateNamedPipeW` and the connect call.
-const ERROR_PIPE_CONNECTED: u32 = 535;
 /// Bounded tail window read from the log file for diagnostics.
 const LOG_TAIL_WINDOW: u64 = 64 * 1024;
 /// Maximum characters kept from any single log line.
 pub const LOG_LINE_MAX_CHARS: usize = 500;
 
 /// Machine-readable error shared by the wire protocol and the CLI envelope.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IpcError {
     /// Stable snake_case code; agents branch on this, never on `message`.
     pub code: String,
     /// Human sentence (existing `Config`/`Hotkey` messages reused verbatim).
     pub message: String,
     /// Machine-usable extras; always a JSON object (possibly empty).
-    #[serde(default)]
-    pub details: Value,
+    pub details: Json,
 }
 
 impl IpcError {
@@ -69,19 +59,94 @@ impl IpcError {
         Self {
             code: code.into(),
             message: message.into(),
-            details: json!({}),
+            details: Json::obj(Vec::new()),
         }
     }
 
     /// Attach/replace the details object.
-    pub fn with_details(mut self, details: Value) -> Self {
+    pub fn with_details(mut self, details: Json) -> Self {
         self.details = details;
         self
     }
 }
 
+impl IpcError {
+    /// Serialize to the wire object (field order: code, message, details).
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("code".to_owned(), Json::from(self.code.clone())),
+            ("message".to_owned(), Json::from(self.message.clone())),
+            ("details".to_owned(), self.details.clone()),
+        ])
+    }
+
+    /// Parse from a wire object; `None` when code/message are not strings.
+    /// Missing details default to `null`, matching the old serde default.
+    pub fn from_json(value: &Json) -> Option<IpcError> {
+        Some(IpcError {
+            code: value.get("code")?.as_str()?.to_owned(),
+            message: value.get("message")?.as_str()?.to_owned(),
+            details: value.get("details").cloned().unwrap_or(Json::Null),
+        })
+    }
+}
+
+impl IpcRequest {
+    /// Serialize to the wire object (schema, id, command, args order).
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("schema".to_owned(), Json::from(self.schema.clone())),
+            ("id".to_owned(), Json::from(self.id.clone())),
+            ("command".to_owned(), Json::from(self.command.clone())),
+            ("args".to_owned(), self.args.clone()),
+        ])
+    }
+
+    /// Parse from a wire object; missing args default to `null` (old serde
+    /// default). Returns `None` on missing/wrong-typed required fields.
+    pub fn from_json(value: &Json) -> Option<IpcRequest> {
+        Some(IpcRequest {
+            schema: value.get("schema")?.as_str()?.to_owned(),
+            id: value.get("id")?.as_str()?.to_owned(),
+            command: value.get("command")?.as_str()?.to_owned(),
+            args: value.get("args").cloned().unwrap_or(Json::Null),
+        })
+    }
+}
+
+impl IpcResponse {
+    /// Serialize to the wire object (schema, id, ok, data, error order).
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("schema".to_owned(), Json::from(self.schema.clone())),
+            ("id".to_owned(), Json::from(self.id.clone())),
+            ("ok".to_owned(), Json::from(self.ok)),
+            ("data".to_owned(), self.data.clone()),
+            (
+                "error".to_owned(),
+                self.error.as_ref().map_or(Json::Null, IpcError::to_json),
+            ),
+        ])
+    }
+
+    /// Parse from a wire object; `None` on missing/wrong-typed fields.
+    pub fn from_json(value: &Json) -> Option<IpcResponse> {
+        let error = match value.get("error") {
+            None | Some(Json::Null) => None,
+            Some(error_value) => Some(IpcError::from_json(error_value)?),
+        };
+        Some(IpcResponse {
+            schema: value.get("schema")?.as_str()?.to_owned(),
+            id: value.get("id")?.as_str()?.to_owned(),
+            ok: value.get("ok")?.as_bool()?,
+            data: value.get("data").cloned().unwrap_or(Json::Null),
+            error,
+        })
+    }
+}
+
 /// One framed request from CLI to tray.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IpcRequest {
     /// Must equal [`IPC_SCHEMA`].
     pub schema: String,
@@ -90,12 +155,11 @@ pub struct IpcRequest {
     /// One of [`KNOWN_WIRE_COMMANDS`].
     pub command: String,
     /// Per-command arguments (may carry `timeout_ms` for the server budget).
-    #[serde(default)]
-    pub args: Value,
+    pub args: Json,
 }
 
 /// One framed response from tray to CLI.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IpcResponse {
     /// Always [`IPC_SCHEMA`].
     pub schema: String,
@@ -104,14 +168,14 @@ pub struct IpcResponse {
     /// `false` iff `error` is present (partial failures keep `data`).
     pub ok: bool,
     /// Command payload, or `null` on pure errors.
-    pub data: Value,
+    pub data: Json,
     /// Error object or `null`.
     pub error: Option<IpcError>,
 }
 
 impl IpcResponse {
     /// Successful response carrying `data`.
-    pub fn ok(id: impl Into<String>, data: Value) -> Self {
+    pub fn ok(id: impl Into<String>, data: Json) -> Self {
         Self {
             schema: IPC_SCHEMA.to_owned(),
             id: id.into(),
@@ -127,13 +191,13 @@ impl IpcResponse {
             schema: IPC_SCHEMA.to_owned(),
             id: id.into(),
             ok: false,
-            data: Value::Null,
+            data: Json::Null,
             error: Some(error),
         }
     }
 
     /// Partial-failure response: `ok:false` with populated `data` (§6.3).
-    pub fn err_with_data(id: impl Into<String>, data: Value, error: IpcError) -> Self {
+    pub fn err_with_data(id: impl Into<String>, data: Json, error: IpcError) -> Self {
         Self {
             schema: IPC_SCHEMA.to_owned(),
             id: id.into(),
@@ -247,14 +311,17 @@ pub fn changed_fields(current: &Config, merged: &Config) -> Vec<String> {
 }
 
 /// Canonical `config` object shared by status/settings/diagnostics (§5.1).
-pub fn config_json(config: &Config) -> Value {
-    json!({
-        "interval_ms": config.interval_ms,
-        "move_x": config.move_x,
-        "move_y": config.move_y,
-        "hotkey": config.hotkey.format(),
-        "hotkey_disabled": config.hotkey.is_disabled(),
-    })
+pub fn config_json(config: &Config) -> Json {
+    Json::obj(vec![
+        ("interval_ms".to_owned(), Json::from(config.interval_ms)),
+        ("move_x".to_owned(), Json::from(config.move_x)),
+        ("move_y".to_owned(), Json::from(config.move_y)),
+        ("hotkey".to_owned(), Json::from(config.hotkey.format())),
+        (
+            "hotkey_disabled".to_owned(),
+            Json::from(config.hotkey.is_disabled()),
+        ),
+    ])
 }
 
 /// Map a `Config::validate`/`Hotkey` message to its field name, for
@@ -275,9 +342,9 @@ pub fn field_for_message(message: &str) -> Option<&'static str> {
 
 /// Build a `validation_error` (exit 4) from an existing validator message.
 pub fn validation_error(message: String) -> IpcError {
-    let mut details = json!({});
+    let mut details = Json::obj(Vec::new());
     if let Some(field) = field_for_message(&message) {
-        details["field"] = json!(field);
+        details["field"] = Json::from(field);
     }
     IpcError::new("validation_error", message).with_details(details)
 }
@@ -286,7 +353,7 @@ pub fn validation_error(message: String) -> IpcError {
 ///
 /// Unknown keys and wrong types (including numeric strings and floats) are
 /// `validation_error`s naming the key — never coerced (§1.3, §3.4).
-pub fn patch_from_json_value(value: &Value) -> Result<SettingsPatch, IpcError> {
+pub fn patch_from_json_value(value: &Json) -> Result<SettingsPatch, IpcError> {
     let Some(object) = value.as_object() else {
         return Err(IpcError::new(
             "validation_error",
@@ -322,8 +389,12 @@ pub fn patch_from_json_value(value: &Value) -> Result<SettingsPatch, IpcError> {
                 match Hotkey::parse(text) {
                     Ok(hotkey) => patch.hotkey = Some(hotkey),
                     Err(message) => {
-                        return Err(IpcError::new("validation_error", message)
-                            .with_details(json!({"key": "hotkey", "field": "hotkey"})));
+                        return Err(IpcError::new("validation_error", message).with_details(
+                            Json::obj(vec![
+                                ("key".to_owned(), Json::from("hotkey")),
+                                ("field".to_owned(), Json::from("hotkey")),
+                            ]),
+                        ));
                     }
                 }
             }
@@ -332,7 +403,7 @@ pub fn patch_from_json_value(value: &Value) -> Result<SettingsPatch, IpcError> {
                     "validation_error",
                     format!("Unknown settings field \"{other}\"."),
                 )
-                .with_details(json!({"key": other})));
+                .with_details(Json::obj(vec![("key".to_owned(), Json::from(other))])));
             }
         }
     }
@@ -345,25 +416,25 @@ fn patch_type_error(key: &str, expected: &str) -> IpcError {
         "validation_error",
         format!("Settings field \"{key}\" must be {expected}."),
     )
-    .with_details(json!({"key": key}))
+    .with_details(Json::obj(vec![("key".to_owned(), Json::from(key))]))
 }
 
 /// Serialize a patch for the wire: absent fields omitted, hotkey canonical.
-pub fn patch_to_json_value(patch: &SettingsPatch) -> Value {
-    let mut object = serde_json::Map::new();
+pub fn patch_to_json_value(patch: &SettingsPatch) -> Json {
+    let mut object = Json::obj(Vec::new());
     if let Some(value) = patch.interval_ms {
-        object.insert("interval_ms".to_owned(), json!(value));
+        object.insert("interval_ms", Json::from(value));
     }
     if let Some(value) = patch.move_x {
-        object.insert("move_x".to_owned(), json!(value));
+        object.insert("move_x", Json::from(value));
     }
     if let Some(value) = patch.move_y {
-        object.insert("move_y".to_owned(), json!(value));
+        object.insert("move_y", Json::from(value));
     }
     if let Some(hotkey) = patch.hotkey {
-        object.insert("hotkey".to_owned(), json!(hotkey.format()));
+        object.insert("hotkey", Json::from(hotkey.format()));
     }
-    Value::Object(object)
+    object
 }
 
 /// Persistence seam for `execute_settings_set` (production: `Config::save_to`).
@@ -426,8 +497,10 @@ pub fn execute_settings_set(
     }
     if let Err(message) = persister.save(&merged, path) {
         return Err(Box::new((
-            IpcError::new("persist_failed", message)
-                .with_details(json!({"config_path": path.display().to_string()})),
+            IpcError::new("persist_failed", message).with_details(Json::obj(vec![(
+                "config_path".to_owned(),
+                Json::from(path.display().to_string()),
+            )])),
             None,
         )));
     }
@@ -443,25 +516,35 @@ pub fn execute_settings_set(
         }
         Err(message) => {
             outcome.hotkey_registered = Some(false);
-            let error =
-                IpcError::new("hotkey_registration_failed", message.clone()).with_details(json!({
-                    "hotkey_error": message,
-                    "config_persisted_path": path.display().to_string(),
-                }));
+            let error = IpcError::new("hotkey_registration_failed", message.clone()).with_details(
+                Json::obj(vec![
+                    ("hotkey_error".to_owned(), Json::from(message)),
+                    (
+                        "config_persisted_path".to_owned(),
+                        Json::from(path.display().to_string()),
+                    ),
+                ]),
+            );
             Err(Box::new((error, Some(outcome))))
         }
     }
 }
 
 /// `data` payload for a settings-set outcome (§6.2/§6.3).
-pub fn settings_set_data(outcome: &SettingsSetOutcome) -> Value {
-    json!({
-        "config": config_json(&outcome.config),
-        "changed_fields": outcome.changed_fields,
-        "persisted": outcome.persisted,
-        "applied": outcome.applied,
-        "hotkey_registered": outcome.hotkey_registered,
-    })
+pub fn settings_set_data(outcome: &SettingsSetOutcome) -> Json {
+    Json::obj(vec![
+        ("config".to_owned(), config_json(&outcome.config)),
+        (
+            "changed_fields".to_owned(),
+            Json::from(outcome.changed_fields.clone()),
+        ),
+        ("persisted".to_owned(), Json::from(outcome.persisted)),
+        ("applied".to_owned(), Json::from(outcome.applied)),
+        (
+            "hotkey_registered".to_owned(),
+            Json::from(outcome.hotkey_registered),
+        ),
+    ])
 }
 
 /// Failure mode of one framed read.
@@ -560,868 +643,25 @@ pub fn read_log_tail(path: &Path, lines: usize) -> Result<Vec<String>, String> {
     Ok(tail)
 }
 
-/// Client-side transport failure with a stable machine code.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TransportError {
-    /// Stable code from §4.3 (e.g. `tray_not_running`, `ipc_timeout`).
-    pub code: String,
-    /// Human message.
-    pub message: String,
-    /// Machine-usable extras (e.g. `windows_error`).
-    pub details: Value,
-}
-
-impl TransportError {
-    /// Build a transport error with empty details.
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            details: json!({}),
-        }
-    }
-
-    /// Attach a Windows error code detail.
-    pub fn with_windows_error(mut self, code: u32) -> Self {
-        self.details["windows_error"] = json!(code);
-        self
-    }
-}
-
-/// One synchronous request/response round trip. Implemented by the real
-/// named-pipe client and by in-memory fakes in tests (mirrors the
-/// `HotkeyRegistrar` fake pattern).
-pub trait IpcTransport: Send + Sync {
-    /// Send `request` and await its response within `timeout` overall.
-    fn request(
-        &self,
-        request: &IpcRequest,
-        timeout: Duration,
-    ) -> Result<IpcResponse, TransportError>;
-}
-
-/// Production client over `\\.\pipe\Local\Jiggler`.
-#[derive(Debug, Clone)]
-pub struct PipeTransport {
-    /// Pipe path; injectable only so tests can reason about classification.
-    pub pipe_name: String,
-}
-
-impl Default for PipeTransport {
-    /// Default transport aimed at the session pipe.
-    fn default() -> Self {
-        Self {
-            pipe_name: PIPE_NAME.to_owned(),
-        }
-    }
-}
-
-/// Pure classification of a `CreateFileW`/`WaitNamedPipeW` failure code,
-/// extracted so the connect retry policy is unit-testable without pipes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectOutcome {
-    /// `ERROR_FILE_NOT_FOUND` (2): no instance → tray not running.
-    NotRunning,
-    /// `ERROR_ACCESS_DENIED` (5): foreign object owns the name.
-    AccessDenied,
-    /// `ERROR_PIPE_BUSY` (231): all instances taken; wait and retry.
-    BusyRetry,
-    /// Anything else: fatal `ipc_error`.
-    Fatal,
-}
-
-/// Map a Windows error code from pipe connect to its handling (§2.6).
-pub fn classify_connect_error(error: u32) -> ConnectOutcome {
-    match error {
-        2 => ConnectOutcome::NotRunning,
-        5 => ConnectOutcome::AccessDenied,
-        231 => ConnectOutcome::BusyRetry,
-        _ => ConnectOutcome::Fatal,
-    }
-}
-
-impl PipeTransport {
-    /// Connect with busy-retry until the deadline; returns the client file.
-    fn connect(&self, deadline: Instant) -> Result<File, TransportError> {
-        use windows_sys::Win32::Foundation::{GetLastError, GENERIC_READ, GENERIC_WRITE};
-        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
-        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-
-        let name = crate::platform::to_wide(&self.pipe_name);
-        loop {
-            let handle = unsafe {
-                CreateFileW(
-                    name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    0,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    std::ptr::null_mut(),
-                )
-            };
-            if handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-                // SAFETY: CreateFileW returned a valid owned handle.
-                return Ok(unsafe { File::from_raw_handle(handle as _) });
-            }
-            let error = unsafe { GetLastError() };
-            match classify_connect_error(error) {
-                // ERROR_FILE_NOT_FOUND: no instance → tray is not running.
-                ConnectOutcome::NotRunning => {
-                    return Err(TransportError::new(
-                        "tray_not_running",
-                        "Jiggler tray is not running (no IPC pipe found in this session). \
-                         Start the tray app first.",
-                    ));
-                }
-                // ERROR_ACCESS_DENIED: a foreign object owns the name.
-                ConnectOutcome::AccessDenied => {
-                    return Err(TransportError::new(
-                        "ipc_access_denied",
-                        "Access to the Jiggler IPC pipe was denied.",
-                    )
-                    .with_windows_error(error));
-                }
-                // ERROR_PIPE_BUSY: all instances taken; wait and retry.
-                ConnectOutcome::BusyRetry => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(TransportError::new(
-                            "ipc_busy",
-                            "All Jiggler IPC pipe instances are busy.",
-                        ));
-                    }
-                    let wait_ms = u32::try_from(
-                        deadline
-                            .saturating_duration_since(now)
-                            .min(Duration::from_millis(50))
-                            .as_millis(),
-                    )
-                    .unwrap_or(50);
-                    let waited = unsafe { WaitNamedPipeW(name.as_ptr(), wait_ms) };
-                    if waited == 0 {
-                        let wait_error = unsafe { GetLastError() };
-                        if classify_connect_error(wait_error) == ConnectOutcome::NotRunning {
-                            return Err(TransportError::new(
-                                "tray_not_running",
-                                "Jiggler tray is not running (no IPC pipe found in this session). \
-                                 Start the tray app first.",
-                            ));
-                        }
-                        if classify_connect_error(wait_error) != ConnectOutcome::BusyRetry
-                            && Instant::now() >= deadline
-                        {
-                            return Err(TransportError::new(
-                                "ipc_busy",
-                                "All Jiggler IPC pipe instances are busy.",
-                            )
-                            .with_windows_error(wait_error));
-                        }
-                    }
-                }
-                ConnectOutcome::Fatal => {
-                    return Err(TransportError::new(
-                        "ipc_error",
-                        format!(
-                            "Could not connect to the Jiggler IPC pipe (Windows error {error})."
-                        ),
-                    )
-                    .with_windows_error(error));
-                }
-            }
-        }
-    }
-}
-
-impl IpcTransport for PipeTransport {
-    /// One request/response per connection. The synchronous read runs on a
-    /// reader thread behind `recv_timeout` because `ReadFile` itself cannot
-    /// be timed out portably; on timeout this process exits and the blocked
-    /// thread dies with it.
-    fn request(
-        &self,
-        request: &IpcRequest,
-        timeout: Duration,
-    ) -> Result<IpcResponse, TransportError> {
-        let deadline = Instant::now() + timeout;
-        let payload = serde_json::to_vec(request).map_err(|error| {
-            TransportError::new("ipc_error", format!("Could not encode request: {error}"))
-        })?;
-        if payload.len() > MAX_REQUEST_LEN as usize {
-            return Err(TransportError::new(
-                "ipc_error",
-                "Request exceeds the 64 KiB IPC limit.",
-            ));
-        }
-        let mut writer = self.connect(deadline)?;
-        let mut reader = writer.try_clone().map_err(|error| {
-            TransportError::new(
-                "ipc_disconnected",
-                format!("IPC pipe disconnected: {error}"),
-            )
-        })?;
-        let (result_tx, result_rx) = mpsc::channel::<Result<Vec<u8>, FrameError>>();
-        std::thread::spawn(move || {
-            let _ = result_tx.send(read_frame(&mut reader, MAX_RESPONSE_LEN));
-        });
-        write_frame(&mut writer, &payload).map_err(|error| {
-            TransportError::new(
-                "ipc_disconnected",
-                format!("IPC pipe disconnected: {error}"),
-            )
-        })?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let bytes = match result_rx.recv_timeout(remaining) {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(FrameError::Oversized { .. })) => {
-                return Err(TransportError::new(
-                    "malformed_response",
-                    "Jiggler tray sent an oversized IPC response.",
-                ));
-            }
-            Ok(Err(_)) => {
-                return Err(TransportError::new(
-                    "ipc_disconnected",
-                    "Jiggler tray closed the IPC connection without a response.",
-                ));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(TransportError::new(
-                    "ipc_timeout",
-                    "Timed out waiting for the Jiggler tray to respond.",
-                ));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(TransportError::new(
-                    "ipc_disconnected",
-                    "Jiggler tray closed the IPC connection without a response.",
-                ));
-            }
-        };
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            TransportError::new("malformed_response", "Jiggler tray sent invalid UTF-8.")
-        })?;
-        let response: IpcResponse = serde_json::from_str(text).map_err(|_| {
-            TransportError::new(
-                "malformed_response",
-                "Jiggler tray sent a malformed response.",
-            )
-        })?;
-        if response.schema != IPC_SCHEMA {
-            return Err(TransportError::new(
-                "protocol_mismatch",
-                "Jiggler tray spoke an unknown IPC protocol version.",
-            ));
-        }
-        if response.id != request.id {
-            return Err(TransportError::new(
-                "malformed_response",
-                "Jiggler tray response id did not match the request.",
-            ));
-        }
-        Ok(response)
-    }
-}
-
-/// Free a security descriptor built by `create_pipe_instance`.
-fn free_security_descriptor(descriptor: *mut std::ffi::c_void) {
-    if !descriptor.is_null() {
-        unsafe {
-            windows_sys::Win32::Foundation::LocalFree(descriptor);
-        }
-    }
-}
-
-/// Set once the DACL-fallback warning has been emitted (once per process).
-static DACL_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
-
-/// Owner-only DACL SDDL naming one explicit user SID.
-///
-/// `CO` (creator-owner) does not authorize pipe clients here: a pipe built
-/// with `D:P(A;;GA;;;CO)` denied its own creator's `CreateFileW` with
-/// ERROR_ACCESS_DENIED in isolated repro, while the explicit SID allowed it.
-fn owner_only_sddl(user_sid: &str) -> String {
-    format!("D:P(A;;GA;;;{user_sid})")
-}
-
-/// Current token user SID as a string (`S-1-5-...`), or `None` on any failure.
-fn current_user_sid_string() -> Option<String> {
-    use windows_sys::core::PWSTR;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        let mut needed: u32 = 0;
-        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
-            CloseHandle(token);
-            return None;
-        }
-        let mut buffer = vec![0u8; needed as usize];
-        let copied = GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        );
-        CloseHandle(token);
-        if copied == 0 {
-            return None;
-        }
-        let user = &*(buffer.as_ptr().cast::<TOKEN_USER>());
-        let mut sid_string: PWSTR = std::ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut sid_string) == 0 || sid_string.is_null() {
-            return None;
-        }
-        let mut units = Vec::new();
-        let mut cursor = sid_string;
-        while *cursor != 0 {
-            units.push(*cursor);
-            cursor = cursor.add(1);
-        }
-        LocalFree(sid_string.cast());
-        String::from_utf16(&units).ok()
-    }
-}
-
-/// Create one pipe instance (byte mode, remote clients rejected, ≤4).
-/// Returns the raw handle as `usize` so no `HANDLE` typing leaks into tests.
-/// When SDDL conversion fails the default DACL is used and the weaker
-/// posture is logged exactly once via `log` (reviewer finding 5).
-fn create_pipe_instance(log: &dyn Fn(String)) -> Result<usize, String> {
-    create_named_pipe_instance(PIPE_NAME, log)
-}
-
-/// [`create_pipe_instance`] on an explicit name; tests use a unique name so
-/// they never touch the tray's real pipe.
-fn create_named_pipe_instance(pipe_name: &str, log: &dyn Fn(String)) -> Result<usize, String> {
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
-    };
-
-    let name = crate::platform::to_wide(pipe_name);
-    // Owner-only DACL via SDDL naming the current user SID explicitly (see
-    // `owner_only_sddl`); otherwise default DACL (the weaker-posture fallback
-    // fold: Local\ scope + PID/session check).
-    let sddl_text = current_user_sid_string().map(|sid| owner_only_sddl(&sid));
-    let sddl = sddl_text.as_deref().map(crate::platform::to_wide);
-    let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
-    let converted = match &sddl {
-        Some(sddl) => unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            )
-        },
-        None => 0,
-    };
-    let (attributes, have_dacl) = if converted != 0 && !descriptor.is_null() {
-        (
-            SECURITY_ATTRIBUTES {
-                nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
-                lpSecurityDescriptor: descriptor,
-                bInheritHandle: 0,
-            },
-            true,
-        )
-    } else {
-        if !DACL_FALLBACK_WARNED.swap(true, Ordering::AcqRel) {
-            log("IPC owner-only DACL unavailable; using default DACL \
-                 (Local\\ scope + client PID/session check still apply)"
-                .to_owned());
-        }
-        (SECURITY_ATTRIBUTES::default(), false)
-    };
-    let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-    let handle = unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
-            mode,
-            MAX_PIPE_INSTANCES,
-            65_536,
-            65_536,
-            0,
-            if have_dacl {
-                &raw const attributes
-            } else {
-                std::ptr::null()
-            },
-        )
-    };
-    if have_dacl {
-        free_security_descriptor(descriptor);
-    }
-    if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        let error = unsafe { GetLastError() };
-        return Err(format!(
-            "Could not create IPC pipe (Windows error {error}){}",
-            if have_dacl {
-                ""
-            } else {
-                "; owner-only DACL unavailable, using default DACL"
-            }
-        ));
-    }
-    Ok(handle as usize)
-}
-
-/// Cheap defense-in-depth: accept only same-session clients with a real PID.
-/// Fails closed when the client's PID/session cannot be established; only
-/// our own session lookup failing is permissive (and logged), since there
-/// is then nothing trustworthy to compare against.
-fn client_allowed(handle: usize, log: &dyn Fn(String)) -> bool {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    let mut client_pid: u32 = 0;
-    let ok = unsafe { GetNamedPipeClientProcessId(handle as HANDLE, &mut client_pid) };
-    if ok == 0 || client_pid == 0 {
-        return false;
-    }
-    let mut client_session: u32 = 0;
-    let mut own_session: u32 = 0;
-    let client_known = unsafe { ProcessIdToSessionId(client_pid, &mut client_session) } != 0;
-    if !client_known {
-        log(format!(
-            "IPC client session lookup failed for pid {client_pid}; rejecting"
-        ));
-        return false;
-    }
-    let own_known = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session) } != 0;
-    if !own_known {
-        log("IPC own session lookup failed; cannot verify client session".to_owned());
-        return true;
-    }
-    client_session == own_session
-}
-
-/// Wake a blocked accept loop with a dummy connection (best effort).
-fn wake_accept_loop() {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE};
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
-
-    let name = crate::platform::to_wide(PIPE_NAME);
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        unsafe { CloseHandle(handle) };
-    } else {
-        let _ = unsafe { GetLastError() };
-    }
-}
-
-/// Owner of the `jiggler-ipc` accept thread. Shutting down sets the flag,
-/// wakes `ConnectNamedPipe` with a dummy client, and joins (bounded).
-pub struct IpcServer {
-    shutdown: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl IpcServer {
-    /// Spawn the accept thread. `wrap` turns a job into the caller's event
-    /// type; `busy` is the Settings-modal pre-check flag; `log` receives one
-    /// coalesced diagnostic line per failure (never panics, never blocks UI).
-    pub fn spawn<T: Send + 'static>(
-        proxy: winit::event_loop::EventLoopProxy<T>,
-        wrap: Arc<dyn Fn(IpcJob) -> T + Send + Sync>,
-        busy: Arc<AtomicBool>,
-        log: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<Self, String> {
-        // Create the first instance synchronously so a drained pipe name or
-        // DACL failure is reported to the caller (which logs and continues
-        // without IPC) instead of dying silently on the accept thread.
-        let first = create_pipe_instance(&*log).inspect_err(|error| {
-            log(error.clone());
-        })?;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let counter = Arc::new(AtomicUsize::new(0));
-        let thread_shutdown = Arc::clone(&shutdown);
-        let thread_counter = Arc::clone(&counter);
-        let thread_log = Arc::clone(&log);
-        let spawned = std::thread::Builder::new()
-            .name("jiggler-ipc".to_owned())
-            .spawn(move || {
-                accept_loop(
-                    first,
-                    proxy,
-                    wrap,
-                    busy,
-                    thread_log,
-                    thread_shutdown,
-                    thread_counter,
-                )
-            });
-        let worker = match spawned {
-            Ok(worker) => worker,
-            Err(error) => {
-                // The closure owns `first` only once spawned; on failure it
-                // is dropped with the builder, so close the handle here or
-                // the pipe instance leaks for the life of the process.
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(
-                        first as windows_sys::Win32::Foundation::HANDLE,
-                    );
-                }
-                return Err(format!("Could not start the IPC thread: {error}"));
-            }
-        };
-        Ok(Self {
-            shutdown,
-            worker: Some(worker),
-        })
-    }
-
-    /// Stop accepting, wake the blocked connect, and join with a bound.
-    /// A wedged accept thread is detached rather than stalling tray exit.
-    pub fn shutdown(mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        wake_accept_loop();
-        if let Some(worker) = self.worker.take() {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !worker.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-                wake_accept_loop();
-            }
-            if worker.is_finished() {
-                let _ = worker.join();
-            }
-        }
-    }
-}
-
-/// Wait until a new pending pipe instance may be created without exceeding
-/// the OS instance cap. Instances in existence = active-serving + 1 pending,
-/// so creation is gated at `MAX_PIPE_INSTANCES - 1` active connections:
-/// with 3 active + 1 pending the pipe is full, and further clients receive
-/// `ERROR_PIPE_BUSY` (→ `WaitNamedPipe` → `ipc_busy` exit 6) instead of
-/// connecting to a doomed instance. Creation failures are retried forever
-/// (transient resource pressure must not kill IPC until restart).
-fn next_instance(
-    log: &dyn Fn(String),
-    shutdown: &AtomicBool,
-    counter: &AtomicUsize,
-) -> Option<usize> {
-    while !shutdown.load(Ordering::Acquire) {
-        if counter.load(Ordering::Acquire) < (MAX_PIPE_INSTANCES - 1) as usize {
-            match create_pipe_instance(log) {
-                Ok(handle) => return Some(handle),
-                Err(error) => {
-                    log(format!("IPC pipe creation failed, retrying: {error}"));
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    None
-}
-
-/// Accept loop: one outstanding pipe instance at a time, each connection
-/// served on its own bounded thread so a wedged client cannot starve others.
-#[allow(clippy::too_many_arguments)]
-fn accept_loop<T: Send + 'static>(
-    first: usize,
-    proxy: winit::event_loop::EventLoopProxy<T>,
-    wrap: Arc<dyn Fn(IpcJob) -> T + Send + Sync>,
-    busy: Arc<AtomicBool>,
-    log: Arc<dyn Fn(String) + Send + Sync>,
-    shutdown: Arc<AtomicBool>,
-    counter: Arc<AtomicUsize>,
-) {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
-    use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
-
-    let mut instance = first;
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            unsafe { CloseHandle(instance as HANDLE) };
-            return;
-        }
-        let connected = unsafe { ConnectNamedPipe(instance as HANDLE, std::ptr::null_mut()) };
-        if connected == 0 {
-            let error = unsafe { GetLastError() };
-            // ERROR_PIPE_CONNECTED: client raced us; treat as connected.
-            if error != ERROR_PIPE_CONNECTED {
-                unsafe { CloseHandle(instance as HANDLE) };
-                if shutdown.load(Ordering::Acquire) {
-                    return;
-                }
-                log(format!(
-                    "IPC ConnectNamedPipe failed (Windows error {error}); retrying"
-                ));
-                std::thread::sleep(Duration::from_millis(50));
-                match next_instance(&*log, &shutdown, &counter) {
-                    Some(next) => {
-                        instance = next;
-                        continue;
-                    }
-                    None => return,
-                }
-            }
-        }
-        if shutdown.load(Ordering::Acquire) {
-            unsafe { CloseHandle(instance as HANDLE) };
-            return;
-        }
-        // Bound concurrency. Excess (>cap) connections cannot normally reach
-        // here — gating in `next_instance` means no pending instance exists
-        // at cap, so the OS answers `ERROR_PIPE_BUSY` first — but keep the
-        // counter check as defense against races.
-        let active = counter.load(Ordering::Acquire);
-        let allowed = client_allowed(instance, &*log);
-        let serve = if active < MAX_PIPE_INSTANCES as usize && allowed {
-            counter.fetch_add(1, Ordering::AcqRel);
-            true
-        } else {
-            log("IPC connection rejected (busy or foreign client)".to_owned());
-            false
-        };
-        if serve {
-            let conn_proxy = proxy.clone();
-            let conn_wrap = Arc::clone(&wrap);
-            let conn_busy = Arc::clone(&busy);
-            let conn_log = Arc::clone(&log);
-            let conn_counter = Arc::clone(&counter);
-            let handle = instance;
-            let spawned = std::thread::Builder::new()
-                .name("jiggler-ipc-conn".to_owned())
-                .spawn(move || {
-                    serve_connection(handle, conn_proxy, conn_wrap, conn_busy, conn_log);
-                    conn_counter.fetch_sub(1, Ordering::AcqRel);
-                });
-            if spawned.is_err() {
-                counter.fetch_sub(1, Ordering::AcqRel);
-                unsafe { CloseHandle(instance as HANDLE) };
-            }
-        } else {
-            unsafe { CloseHandle(instance as HANDLE) };
-        }
-        match next_instance(&*log, &shutdown, &counter) {
-            Some(next) => instance = next,
-            None => return,
-        }
-    }
-}
-
-/// Serve one connection: read one request, apply the busy pre-check, forward
-/// to the UI thread, write the framed reply, then close.
-fn serve_connection<T: Send + 'static>(
-    handle: usize,
-    proxy: winit::event_loop::EventLoopProxy<T>,
-    wrap: Arc<dyn Fn(IpcJob) -> T + Send + Sync>,
-    busy: Arc<AtomicBool>,
-    log: Arc<dyn Fn(String) + Send + Sync>,
-) {
-    use windows_sys::Win32::Foundation::HANDLE;
-
-    // SAFETY: the handle came from CreateNamedPipeW and is owned solely here.
-    let mut file = unsafe { File::from_raw_handle(handle as HANDLE as _) };
-    let payload = match read_frame(&mut file, MAX_REQUEST_LEN) {
-        Ok(payload) => payload,
-        Err(error) => {
-            log(format!("IPC request frame rejected: {error}"));
-            return;
-        }
-    };
-    // Pure seam (unit-tested without pipes): parsing, schema/command
-    // validation, the busy pre-check, and dispatch. On reply timeout the
-    // seam yields a framed `ipc_timeout` response instead of a silent
-    // close, so clients with budgets >30 s still see the right code.
-    let dispatch = |job: IpcJob, reply_rx: mpsc::Receiver<IpcResponse>| {
-        let remaining = job.deadline.saturating_duration_since(Instant::now());
-        if proxy.send_event(wrap(job)).is_err() {
-            return Err(DispatchError::SendFailed);
-        }
-        match reply_rx.recv_timeout(remaining) {
-            Ok(response) => Ok(response),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(DispatchError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(DispatchError::SendFailed),
-        }
-    };
-    if let Some(response) = process_request_payload(&payload, &busy, &dispatch) {
-        let _ = write_reply(&mut file, &response);
-    }
-}
-
-/// How dispatching a job to the UI thread can fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DispatchError {
-    /// Event loop gone / reply channel dropped without a reply.
-    SendFailed,
-    /// No reply within the job budget.
-    Timeout,
-}
-
-/// Pure per-request seam over raw payload bytes: UTF-8/JSON parse, schema
-/// and command validation, Settings-modal busy pre-check, and dispatch via
-/// the injected closure. Returns the response to frame, or `None` to close
-/// silently (send failure only — timeouts produce an `ipc_timeout` reply).
-/// Extracted so every branch is unit-testable without real pipes/sessions.
-fn process_request_payload(
-    payload: &[u8],
-    busy: &AtomicBool,
-    dispatch: &dyn Fn(IpcJob, mpsc::Receiver<IpcResponse>) -> Result<IpcResponse, DispatchError>,
-) -> Option<IpcResponse> {
-    let text = match std::str::from_utf8(payload) {
-        Ok(text) => text,
-        Err(_) => {
-            return Some(IpcResponse::err(
-                "",
-                IpcError::new("malformed_request", "Request was not valid UTF-8."),
-            ));
-        }
-    };
-    let request: IpcRequest = match serde_json::from_str(text) {
-        Ok(request) => request,
-        Err(_) => {
-            return Some(IpcResponse::err(
-                "",
-                IpcError::new("malformed_request", "Request was not valid JSON."),
-            ));
-        }
-    };
-    let id = request.id.clone();
-    if request.schema != IPC_SCHEMA {
-        return Some(IpcResponse::err(
-            id,
-            IpcError::new("protocol_mismatch", "Request schema is not jiggler.ipc.v1."),
-        ));
-    }
-    if !KNOWN_WIRE_COMMANDS.contains(&request.command.as_str()) {
-        return Some(IpcResponse::err(
-            id,
-            IpcError::new("unknown_command", "Unknown IPC command."),
-        ));
-    }
-    // Settings modal pre-check: no UI hop, no queueing (§2.4).
-    if busy.load(Ordering::Acquire) {
-        return Some(IpcResponse::err(
-            id,
-            IpcError::new("busy", "Settings dialog is open.")
-                .with_details(json!({"reason": "settings_open"})),
-        ));
-    }
-    let budget_ms = request
-        .args
-        .get("timeout_ms")
-        .and_then(Value::as_u64)
-        .filter(|value| (100..=60_000).contains(value))
-        .unwrap_or(5_000)
-        .min(30_000);
-    let deadline = Instant::now() + Duration::from_millis(budget_ms);
-    let (reply_tx, reply_rx) = mpsc::channel::<IpcResponse>();
-    let job = IpcJob {
-        request,
-        reply_tx,
-        deadline,
-    };
-    match dispatch(job, reply_rx) {
-        Ok(response) => Some(response),
-        Err(DispatchError::Timeout) => Some(IpcResponse::err(
-            id,
-            IpcError::new(
-                "ipc_timeout",
-                "Timed out waiting for the Jiggler tray to respond.",
-            ),
-        )),
-        Err(DispatchError::SendFailed) => None,
-    }
-}
-
-/// Serialize and frame a response. An oversized payload first loses
-/// `log_tail` lines (front-first, then per-line truncation) per §3.3 —
-/// size is never an error for diagnostics-shaped payloads. Only a payload
-/// still oversized after truncation falls back to a small error frame.
-fn write_reply(writer: &mut impl Write, response: &IpcResponse) -> io::Result<()> {
-    let payload = serialize_response_bounded(response);
-    write_frame(writer, &payload)
-}
-
-/// Serialize `response`, truncating `data.log_tail` until within bounds.
-fn serialize_response_bounded(response: &IpcResponse) -> Vec<u8> {
-    let encode = |value: &IpcResponse| -> Vec<u8> {
-        serde_json::to_vec(value).unwrap_or_else(|_| {
-            br#"{"schema":"jiggler.ipc.v1","id":"","ok":false,"data":null,"error":{"code":"internal_error","message":"Could not encode response.","details":{}}}"#.to_vec()
-        })
-    };
-    let mut payload = encode(response);
-    if payload.len() <= MAX_RESPONSE_LEN as usize {
-        return payload;
-    }
-    // Work on the extracted lines vec (owned), re-inserting per encode, to
-    // avoid holding a mutable borrow of `shrunk` across serialization.
-    let mut shrunk = response.clone();
-    let mut lines: Vec<Value> = shrunk
-        .data
-        .get_mut("log_tail")
-        .and_then(Value::as_array_mut)
-        .map(std::mem::take)
-        .unwrap_or_default();
-    let reencode = |shrunk: &mut IpcResponse, lines: &[Value]| -> Vec<u8> {
-        shrunk.data["log_tail"] = json!(lines);
-        encode(shrunk)
-    };
-    while payload.len() > MAX_RESPONSE_LEN as usize && !lines.is_empty() {
-        lines.remove(0);
-        payload = reencode(&mut shrunk, &lines);
-    }
-    // Still oversized: truncate remaining lines character-wise.
-    while payload.len() > MAX_RESPONSE_LEN as usize {
-        let Some(last) = lines.last_mut() else { break };
-        let Some(text) = last.as_str() else { break };
-        if text.is_empty() {
-            lines.pop();
-        } else {
-            let mut end = text.len() / 2;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            *last = json!(text[..end].to_owned());
-        }
-        payload = reencode(&mut shrunk, &lines);
-    }
-    if payload.len() > MAX_RESPONSE_LEN as usize {
-        let fallback = IpcResponse::err(
-            response.id.clone(),
-            IpcError::new("internal_error", "Response exceeded the IPC size limit."),
-        );
-        payload = encode(&fallback);
-    }
-    payload
-}
+// Client transport and server live in sibling modules (design section 2.1);
+// re-exported here so existing crate::ipc:: paths (app, cli, tests) are stable.
+pub use crate::pipe_client::{
+    classify_connect_error, ConnectOutcome, IpcTransport, PipeTransport, TransportError,
+};
+pub use crate::pipe_server::IpcServer;
+#[cfg(test)]
+pub(crate) use crate::pipe_server::{
+    create_named_pipe_instance, current_user_sid_string, owner_only_sddl, process_request_payload,
+    write_reply, DispatchError,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     /// Zero reader serving at most 3 bytes per read, proving partial reads loop.
     struct ChunkedReader {
@@ -1502,18 +742,17 @@ mod tests {
             (r#"{"move_y":true}"#, "move_y"),
             (r#"{"hotkey":5}"#, "hotkey"),
         ] {
-            let value: Value = serde_json::from_str(text).unwrap();
+            let value: Json = Json::parse(text).unwrap();
             let error = patch_from_json_value(&value).unwrap_err();
             assert_eq!(error.code, "validation_error");
-            assert_eq!(error.details["key"], json!(key), "input {text}");
+            assert_eq!(error.details["key"], Json::from(key), "input {text}");
         }
     }
 
     /// A well-formed patch parses, including empty-string hotkey = disabled.
     #[test]
     fn patch_parses_all_fields() {
-        let value: Value =
-            serde_json::from_str(r#"{"interval_ms":5000,"move_x":1,"hotkey":""}"#).unwrap();
+        let value: Json = Json::parse(r#"{"interval_ms":5000,"move_x":1,"hotkey":""}"#).unwrap();
         let patch = patch_from_json_value(&value).unwrap();
         assert_eq!(patch.interval_ms, Some(5000));
         assert_eq!(patch.move_x, Some(1));
@@ -1524,10 +763,10 @@ mod tests {
     /// Invalid hotkey text is a validation error naming the field.
     #[test]
     fn patch_rejects_bad_hotkey() {
-        let value: Value = serde_json::from_str(r#"{"hotkey":"J"}"#).unwrap();
+        let value: Json = Json::parse(r#"{"hotkey":"J"}"#).unwrap();
         let error = patch_from_json_value(&value).unwrap_err();
         assert_eq!(error.code, "validation_error");
-        assert_eq!(error.details["field"], json!("hotkey"));
+        assert_eq!(error.details["field"], Json::from("hotkey"));
     }
 
     /// `apply_patch` merges only present fields onto the base.
@@ -1745,7 +984,7 @@ mod tests {
         let outcome = partial.expect("partial outcome");
         assert!(outcome.persisted && outcome.applied);
         assert_eq!(outcome.hotkey_registered, Some(false));
-        assert_eq!(error.details["hotkey_error"], json!("already used"));
+        assert_eq!(error.details["hotkey_error"], Json::from("already used"));
     }
 
     /// Full success saves before applying and reports both true.
@@ -1855,10 +1094,14 @@ mod tests {
 
     /// Build a framed request payload for seam tests.
     fn request_payload(schema: &str, command: &str) -> Vec<u8> {
-        serde_json::to_vec(&json!({
-            "schema": schema, "id": "t-1", "command": command, "args": {},
-        }))
-        .unwrap()
+        Json::obj(vec![
+            ("schema".to_owned(), Json::from(schema)),
+            ("id".to_owned(), Json::from("t-1")),
+            ("command".to_owned(), Json::from(command)),
+            ("args".to_owned(), Json::obj(Vec::new())),
+        ])
+        .encode()
+        .into_bytes()
     }
 
     /// Dispatch stub: replies ok echoing the job id unless told to fail.
@@ -1868,7 +1111,7 @@ mod tests {
     ) -> Result<IpcResponse, DispatchError> {
         Ok(IpcResponse::ok(
             job.request.id.clone(),
-            json!({"enabled": true}),
+            Json::obj(vec![("enabled".to_owned(), Json::from(true))]),
         ))
     }
 
@@ -1903,14 +1146,17 @@ mod tests {
         let counting =
             |job: IpcJob, _rx: mpsc::Receiver<IpcResponse>| -> Result<IpcResponse, DispatchError> {
                 dispatched.fetch_add(1, Ordering::Relaxed);
-                Ok(IpcResponse::ok(job.request.id.clone(), json!({})))
+                Ok(IpcResponse::ok(
+                    job.request.id.clone(),
+                    Json::obj(Vec::new()),
+                ))
             };
         let response =
             process_request_payload(&request_payload(IPC_SCHEMA, "status"), &busy, &counting)
                 .unwrap();
         let error = response.error.unwrap();
         assert_eq!(error.code, "busy");
-        assert_eq!(error.details["reason"], json!("settings_open"));
+        assert_eq!(error.details["reason"], Json::from("settings_open"));
         assert_eq!(dispatched.load(Ordering::Relaxed), 0);
     }
 
@@ -1926,7 +1172,7 @@ mod tests {
         )
         .unwrap();
         assert!(response.ok);
-        assert_eq!(response.data["enabled"], json!(true));
+        assert_eq!(response.data["enabled"], Json::from(true));
 
         let timing_out =
             |_job: IpcJob, _rx: mpsc::Receiver<IpcResponse>| Err(DispatchError::Timeout);
@@ -1958,24 +1204,33 @@ mod tests {
             }
         }
         let mut writer = BrokenWriter;
-        assert!(write_reply(&mut writer, &IpcResponse::ok("t-1", json!({}))).is_err());
+        assert!(write_reply(&mut writer, &IpcResponse::ok("t-1", Json::obj(Vec::new()))).is_err());
     }
 
     /// Oversized diagnostics payloads truncate `log_tail`, never error (§3.3).
     #[test]
     fn oversized_response_truncates_log_tail() {
-        let lines: Vec<Value> = (0..200)
-            .map(|index| json!(format!("line-{index}-{}", "x".repeat(2000))))
+        let lines: Vec<Json> = (0..200)
+            .map(|index| Json::from(format!("line-{index}-{}", "x".repeat(2000))))
             .collect();
-        let response = IpcResponse::ok("t-1", json!({"log_tail": lines, "enabled": true}));
+        let response = IpcResponse::ok(
+            "t-1",
+            Json::obj(vec![
+                ("log_tail".to_owned(), Json::from(lines)),
+                ("enabled".to_owned(), Json::from(true)),
+            ]),
+        );
         let mut buffer: Vec<u8> = Vec::new();
         write_reply(&mut buffer, &response).unwrap();
         let payload_len = u32::from_le_bytes(buffer[..4].try_into().unwrap());
         assert!(payload_len <= MAX_RESPONSE_LEN, "len={payload_len}");
-        let parsed: IpcResponse =
-            serde_json::from_slice(&buffer[4..4 + payload_len as usize]).unwrap();
+        let parsed = IpcResponse::from_json(
+            &Json::parse(std::str::from_utf8(&buffer[4..4 + payload_len as usize]).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(parsed.ok, "must stay a success after truncation");
-        assert_eq!(parsed.data["enabled"], json!(true));
+        assert_eq!(parsed.data["enabled"], Json::from(true));
         assert!(parsed.data["log_tail"].as_array().unwrap().len() < 200);
     }
 

@@ -405,3 +405,57 @@ fn save_rejects_invalid_hotkey() {
     assert!(invalid.save_to(&path).is_err());
     assert!(!path.exists());
 }
+
+/// TOML-valid spellings written before the hand parser still load:
+/// underscore digit separators, `+` on signed axes, and a `#` comment
+/// immediately after an integer value (no intervening space).
+#[test]
+fn toml_compat_spellings_load() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"interval_ms = 1_000\nmove_x = +2\nmove_y = 1_0#note\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+    assert!(loaded.warning.is_none(), "warning: {:?}", loaded.warning);
+    assert_eq!(loaded.config.interval_ms, 1_000);
+    assert_eq!(loaded.config.move_x, 2);
+    assert_eq!(loaded.config.move_y, 10);
+    assert_eq!(fs::read(&path).unwrap(), source);
+}
+
+/// Malformed digit groups are still corrupt (preserved + warned), even
+/// though well-formed underscore separators load.
+#[test]
+fn malformed_digit_groups_are_corrupt() {
+    for source in [
+        &b"interval_ms = 1__000\n"[..],
+        b"interval_ms = _1000\n",
+        b"interval_ms = 1000_\n",
+        b"move_x = ++2\n",
+    ] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(CONFIG_FILE_NAME);
+        fs::write(&path, source).unwrap();
+        let loaded = jiggler::config::load_from(&path);
+        assert_eq!(loaded.config, Config::default(), "{source:?}");
+        assert!(loaded.warning.is_some(), "{source:?}");
+        assert_eq!(fs::read(&path).unwrap(), source);
+    }
+}
+
+/// Unknown keys are corrupt under the hand parser (deliberate break from
+/// the old serde ignore-unknown behavior): defaults + warning, file kept.
+#[test]
+fn unknown_key_is_corrupt_and_preserved() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"interval_ms = 1000\nmove_x = 2\nmove_y = 2\nextra_key = 1\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+    assert_eq!(loaded.config, Config::default());
+    let warning = loaded.warning.as_deref().unwrap();
+    assert!(warning.contains("extra_key"), "warning: {warning}");
+    assert_eq!(fs::read(&path).unwrap(), source);
+}

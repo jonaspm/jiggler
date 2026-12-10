@@ -6,7 +6,7 @@
 
 use jiggler::cli::{parse_args, run_cli, OutputMode, ParsedCommand};
 use jiggler::ipc::{IpcRequest, IpcResponse, IpcTransport, TransportError};
-use serde_json::{json, Value};
+use jiggler::json::Json;
 use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::Path;
@@ -26,7 +26,7 @@ struct FakeTransport {
 
 impl FakeTransport {
     /// Always replies `ok` with the given data payload (echoing the id).
-    fn ok(data: Value) -> Self {
+    fn ok(data: Json) -> Self {
         Self {
             responder: Box::new(move |request| {
                 Ok(IpcResponse::ok(request.id.clone(), data.clone()))
@@ -96,29 +96,53 @@ fn run(
 }
 
 /// Parse a single-line JSON envelope from captured output.
-fn envelope(bytes: &[u8]) -> Value {
+fn envelope(bytes: &[u8]) -> Json {
     let text = std::str::from_utf8(bytes).unwrap();
     assert!(text.ends_with('\n'), "envelope must be newline-terminated");
-    serde_json::from_str(text.trim()).unwrap()
+    Json::parse(text.trim()).unwrap()
 }
 
 /// `status` success: exit 0, JSON on stdout only, request recorded.
 #[test]
 fn status_success_writes_stdout_only() {
-    let transport = FakeTransport::ok(json!({
-        "running": true,
-        "enabled": false,
-        "config": {"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false},
-    }));
+    let transport = FakeTransport::ok(Json::obj(vec![
+        ("running".to_owned(), Json::from(true)),
+        ("enabled".to_owned(), Json::from(false)),
+        (
+            "config".to_owned(),
+            Json::obj(vec![
+                ("interval_ms".to_owned(), Json::from(1000)),
+                ("move_x".to_owned(), Json::from(2)),
+                ("move_y".to_owned(), Json::from(2)),
+                ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
+                ("hotkey_disabled".to_owned(), Json::from(false)),
+            ]),
+        ),
+    ]));
     let (code, stdout, stderr) = run(&parsed(&["status"]), &transport, b"", None);
     assert_eq!(code, 0);
     assert!(stderr.is_empty(), "stderr must stay empty on success");
     let value = envelope(&stdout);
-    assert_eq!(value["ok"], json!(true));
-    assert_eq!(value["schema"], json!("jiggler.cli.v1"));
-    assert_eq!(value["command"], json!("status"));
-    assert_eq!(value["data"]["enabled"], json!(false));
+    assert_eq!(value["ok"], Json::from(true));
+    assert_eq!(value["schema"], Json::from("jiggler.cli.v1"));
+    assert_eq!(value["command"], Json::from("status"));
+    assert_eq!(value["data"]["enabled"], Json::from(false));
     assert_eq!(transport.recorded()[0].command, "status");
+}
+
+/// Exact-byte envelope pin: the success envelope text must match this
+/// literal byte-for-byte (field order, compactness, trailing newline),
+/// independent of the Json parser under test used by `envelope()`.
+#[test]
+fn status_success_envelope_is_exact_literal_text() {
+    let transport = FakeTransport::ok(Json::obj(vec![("enabled".to_owned(), Json::from(true))]));
+    let (code, stdout, stderr) = run(&parsed(&["status"]), &transport, b"", None);
+    assert_eq!(code, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&stdout).unwrap(),
+        "{\"ok\":true,\"schema\":\"jiggler.cli.v1\",\"command\":\"status\",\"dry_run\":false,\"data\":{\"enabled\":true},\"error\":null}\n"
+    );
 }
 
 /// Tray-down `status`: exit 3, envelope on stderr only, stdout empty.
@@ -129,9 +153,9 @@ fn tray_not_running_writes_stderr_only() {
     assert_eq!(code, 3);
     assert!(stdout.is_empty(), "stdout must stay empty on error");
     let value = envelope(&stderr);
-    assert_eq!(value["ok"], json!(false));
-    assert_eq!(value["error"]["code"], json!("tray_not_running"));
-    assert_eq!(value["data"], Value::Null);
+    assert_eq!(value["ok"], Json::from(false));
+    assert_eq!(value["error"]["code"], Json::from("tray_not_running"));
+    assert_eq!(value["data"], Json::Null);
 }
 
 /// Transport timeout maps to exit 5.
@@ -141,54 +165,69 @@ fn timeout_maps_to_exit_5() {
     let (code, stdout, stderr) = run(&parsed(&["toggle"]), &transport, b"", None);
     assert_eq!(code, 5);
     assert!(stdout.is_empty());
-    assert_eq!(envelope(&stderr)["error"]["code"], json!("ipc_timeout"));
+    assert_eq!(
+        envelope(&stderr)["error"]["code"],
+        Json::from("ipc_timeout")
+    );
 }
 
 /// `settings set --dry-run --stdin` forwards dry_run + patch to the tray and
 /// applies nothing locally.
 #[test]
 fn settings_set_dry_run_forwards_patch() {
-    let transport = FakeTransport::ok(json!({
-        "config": {"interval_ms":1000,"move_x":3,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false},
-        "changed_fields": ["move_x"],
-        "persisted": false,
-        "applied": false,
-        "hotkey_registered": null,
-    }));
+    let transport = FakeTransport::ok(Json::obj(vec![
+        (
+            "config".to_owned(),
+            Json::obj(vec![
+                ("interval_ms".to_owned(), Json::from(1000)),
+                ("move_x".to_owned(), Json::from(3)),
+                ("move_y".to_owned(), Json::from(2)),
+                ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
+                ("hotkey_disabled".to_owned(), Json::from(false)),
+            ]),
+        ),
+        (
+            "changed_fields".to_owned(),
+            Json::arr(vec![Json::from("move_x")]),
+        ),
+        ("persisted".to_owned(), Json::from(false)),
+        ("applied".to_owned(), Json::from(false)),
+        ("hotkey_registered".to_owned(), Json::Null),
+    ]));
     let command = parsed(&["settings", "set", "--stdin", "--dry-run"]);
     let (code, stdout, stderr) = run(&command, &transport, br#"{"move_x":3}"#, None);
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-    assert_eq!(envelope(&stdout)["data"]["persisted"], json!(false));
+    assert_eq!(envelope(&stdout)["data"]["persisted"], Json::from(false));
     let recorded = transport.recorded();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].command, "settings_set");
-    assert_eq!(recorded[0].args["dry_run"], json!(true));
-    assert_eq!(recorded[0].args["patch"]["move_x"], json!(3));
+    assert_eq!(recorded[0].args["dry_run"], Json::from(true));
+    assert_eq!(recorded[0].args["patch"]["move_x"], Json::from(3));
 }
 
 /// Flags win over the JSON patch on conflicts (§1.3).
 #[test]
 fn flags_win_over_json_patch() {
-    let transport = FakeTransport::ok(json!({"persisted": true}));
+    let transport = FakeTransport::ok(Json::obj(vec![("persisted".to_owned(), Json::from(true))]));
     let command = parsed(&["settings", "set", "--stdin", "--move-x", "9"]);
     let (code, _, _) = run(&command, &transport, br#"{"move_x":3,"move_y":4}"#, None);
     assert_eq!(code, 0);
     let patch = &transport.recorded()[0].args["patch"];
-    assert_eq!(patch["move_x"], json!(9));
-    assert_eq!(patch["move_y"], json!(4));
+    assert_eq!(patch["move_x"], Json::from(9));
+    assert_eq!(patch["move_y"], Json::from(4));
 }
 
 /// An empty JSON patch is exit 2 and never reaches the transport.
 #[test]
 fn empty_json_patch_is_usage_error() {
-    let transport = FakeTransport::ok(json!({}));
+    let transport = FakeTransport::ok(Json::obj(Vec::new()));
     let command = parsed(&["settings", "set", "--stdin"]);
     let (code, stdout, stderr) = run(&command, &transport, b"{}", None);
     assert_eq!(code, 2);
     assert!(stdout.is_empty());
     assert_eq!(
         envelope(&stderr)["error"]["code"],
-        json!("empty_settings_patch")
+        Json::from("empty_settings_patch")
     );
     assert!(transport.recorded().is_empty());
 }
@@ -211,17 +250,20 @@ fn offline_diagnostics_preserves_corrupt_config() {
     let (code, stdout, stderr) = run(&parsed(&["diagnostics"]), &transport, b"", Some(dir.path()));
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
     let value = envelope(&stdout);
-    assert_eq!(value["command"], json!("diagnostics"));
-    assert_eq!(value["data"]["tray"]["running"], json!(false));
-    assert_eq!(value["data"]["file"]["config_valid"], json!(false));
+    assert_eq!(value["command"], Json::from("diagnostics"));
+    assert_eq!(value["data"]["tray"]["running"], Json::from(false));
+    assert_eq!(value["data"]["file"]["config_valid"], Json::from(false));
     assert_eq!(
         value["data"]["file"]["config_source"],
-        json!("default_invalid")
+        Json::from("default_invalid")
     );
     assert!(value["data"]["file"]["config_warning"].is_string());
     assert_eq!(
         value["data"]["file"]["log_tail"],
-        json!(["111 INFO started", "222 WARN x"])
+        Json::arr(vec![
+            Json::from("111 INFO started"),
+            Json::from("222 WARN x")
+        ])
     );
     assert_eq!(std::fs::read(&config_path).unwrap(), corrupt);
 }
@@ -241,10 +283,10 @@ fn diagnostics_require_running_exits_3() {
     assert_eq!(code, 3);
     assert!(stdout.is_empty());
     let value = envelope(&stderr);
-    assert_eq!(value["error"]["code"], json!("tray_not_running"));
+    assert_eq!(value["error"]["code"], Json::from("tray_not_running"));
     assert_eq!(
         value["data"]["file"]["config_source"],
-        json!("default_missing")
+        Json::from("default_missing")
     );
 }
 
@@ -256,8 +298,11 @@ fn version_is_offline() {
     assert_eq!(code, 0);
     assert!(stderr.is_empty());
     let value = envelope(&stdout);
-    assert_eq!(value["command"], json!("version"));
-    assert_eq!(value["data"]["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(value["command"], Json::from("version"));
+    assert_eq!(
+        value["data"]["version"],
+        Json::from(env!("CARGO_PKG_VERSION"))
+    );
     assert!(transport.recorded().is_empty());
 }
 
@@ -276,10 +321,18 @@ fn help_is_offline_human_text() {
 /// `--human` mode: success is one text line on stdout, exit unchanged.
 #[test]
 fn human_status_line() {
-    let transport = FakeTransport::ok(json!({
-        "enabled": true,
-        "config": {"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J"},
-    }));
+    let transport = FakeTransport::ok(Json::obj(vec![
+        ("enabled".to_owned(), Json::from(true)),
+        (
+            "config".to_owned(),
+            Json::obj(vec![
+                ("interval_ms".to_owned(), Json::from(1000)),
+                ("move_x".to_owned(), Json::from(2)),
+                ("move_y".to_owned(), Json::from(2)),
+                ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
+            ]),
+        ),
+    ]));
     let command = parsed(&["status", "--human"]);
     let (code, stdout, stderr) = run(&command, &transport, b"", None);
     assert_eq!(code, 0);
@@ -307,7 +360,10 @@ fn server_validation_error_maps_to_exit_4() {
                 "validation_error",
                 "Interval must be between 100 and 300000 ms.",
             )
-            .with_details(json!({"field": "interval_ms"})),
+            .with_details(Json::obj(vec![(
+                "field".to_owned(),
+                Json::from("interval_ms"),
+            )])),
         ))
     });
     let transport = FakeTransport {
@@ -319,8 +375,11 @@ fn server_validation_error_maps_to_exit_4() {
     assert_eq!(code, 4);
     assert!(stdout.is_empty());
     let value = envelope(&stderr);
-    assert_eq!(value["error"]["code"], json!("validation_error"));
-    assert_eq!(value["error"]["details"]["field"], json!("interval_ms"));
+    assert_eq!(value["error"]["code"], Json::from("validation_error"));
+    assert_eq!(
+        value["error"]["details"]["field"],
+        Json::from("interval_ms")
+    );
 }
 
 /// Partial failure (§6.3): exit 7, `ok:false`, populated `data` on stderr.
@@ -329,15 +388,28 @@ fn partial_failure_exits_7_with_data() {
     let responder: Responder = Box::new(|request: &IpcRequest| {
         Ok(IpcResponse::err_with_data(
             request.id.clone(),
-            json!({
-                "config": {"interval_ms":5000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+X","hotkey_disabled":false},
-                "changed_fields": ["interval_ms"],
-                "persisted": true,
-                "applied": true,
-                "hotkey_registered": false,
-            }),
-            jiggler::ipc::IpcError::new("hotkey_registration_failed", "taken")
-                .with_details(json!({"hotkey_error": "taken"})),
+            Json::obj(vec![
+                (
+                    "config".to_owned(),
+                    Json::obj(vec![
+                        ("interval_ms".to_owned(), Json::from(5000)),
+                        ("move_x".to_owned(), Json::from(2)),
+                        ("move_y".to_owned(), Json::from(2)),
+                        ("hotkey".to_owned(), Json::from("Ctrl+Alt+X")),
+                        ("hotkey_disabled".to_owned(), Json::from(false)),
+                    ]),
+                ),
+                (
+                    "changed_fields".to_owned(),
+                    Json::arr(vec![Json::from("interval_ms")]),
+                ),
+                ("persisted".to_owned(), Json::from(true)),
+                ("applied".to_owned(), Json::from(true)),
+                ("hotkey_registered".to_owned(), Json::from(false)),
+            ]),
+            jiggler::ipc::IpcError::new("hotkey_registration_failed", "taken").with_details(
+                Json::obj(vec![("hotkey_error".to_owned(), Json::from("taken"))]),
+            ),
         ))
     });
     let transport = FakeTransport {
@@ -349,10 +421,13 @@ fn partial_failure_exits_7_with_data() {
     assert_eq!(code, 7);
     assert!(stdout.is_empty());
     let value = envelope(&stderr);
-    assert_eq!(value["ok"], json!(false));
-    assert_eq!(value["error"]["code"], json!("hotkey_registration_failed"));
-    assert_eq!(value["data"]["persisted"], json!(true));
-    assert_eq!(value["data"]["hotkey_registered"], json!(false));
+    assert_eq!(value["ok"], Json::from(false));
+    assert_eq!(
+        value["error"]["code"],
+        Json::from("hotkey_registration_failed")
+    );
+    assert_eq!(value["data"]["persisted"], Json::from(true));
+    assert_eq!(value["data"]["hotkey_registered"], Json::from(false));
 }
 
 /// Wire-level `unknown_command` exits 5, not the client-side usage 2.
@@ -371,20 +446,27 @@ fn wire_unknown_command_exits_5() {
     let (code, stdout, stderr) = run(&parsed(&["status"]), &transport, b"", None);
     assert_eq!(code, 5);
     assert!(stdout.is_empty());
-    assert_eq!(envelope(&stderr)["error"]["code"], json!("unknown_command"));
+    assert_eq!(
+        envelope(&stderr)["error"]["code"],
+        Json::from("unknown_command")
+    );
 }
 
 /// Non-object diagnostics_live payloads degrade instead of panicking.
 #[test]
 fn diagnostics_non_object_payload_degrades() {
-    for payload in [json!("x"), json!([1, 2]), Value::Null] {
+    for payload in [
+        Json::from("x"),
+        Json::arr(vec![Json::from(1), Json::from(2)]),
+        Json::Null,
+    ] {
         let transport = FakeTransport::ok(payload);
         let dir = tempdir().unwrap();
         let (code, stdout, stderr) =
             run(&parsed(&["diagnostics"]), &transport, b"", Some(dir.path()));
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
         let value = envelope(&stdout);
-        assert_eq!(value["data"]["tray"]["running"], json!(false));
+        assert_eq!(value["data"]["tray"]["running"], Json::from(false));
     }
 }
 
@@ -393,18 +475,27 @@ fn diagnostics_non_object_payload_degrades() {
 fn diagnostics_live_merge_server_tail_wins() {
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("jiggler.log"), "offline-line\n").unwrap();
-    let transport = FakeTransport::ok(json!({
-        "running": true,
-        "enabled": true,
-        "log_tail": ["server-line"],
-    }));
+    let transport = FakeTransport::ok(Json::obj(vec![
+        ("running".to_owned(), Json::from(true)),
+        ("enabled".to_owned(), Json::from(true)),
+        (
+            "log_tail".to_owned(),
+            Json::arr(vec![Json::from("server-line")]),
+        ),
+    ]));
     let (code, stdout, _) = run(&parsed(&["diagnostics"]), &transport, b"", Some(dir.path()));
     assert_eq!(code, 0);
     let value = envelope(&stdout);
-    assert_eq!(value["data"]["tray"]["running"], json!(true));
-    assert_eq!(value["data"]["tray"]["enabled"], json!(true));
-    assert_eq!(value["data"]["tray"]["log_tail"], json!(["server-line"]));
-    assert_eq!(value["data"]["file"]["log_tail"], json!(["offline-line"]));
+    assert_eq!(value["data"]["tray"]["running"], Json::from(true));
+    assert_eq!(value["data"]["tray"]["enabled"], Json::from(true));
+    assert_eq!(
+        value["data"]["tray"]["log_tail"],
+        Json::arr(vec![Json::from("server-line")])
+    );
+    assert_eq!(
+        value["data"]["file"]["log_tail"],
+        Json::arr(vec![Json::from("offline-line")])
+    );
 }
 
 /// Busy probe: degrades with reason at exit 0, or exit 6 with --require-running.
@@ -415,7 +506,7 @@ fn diagnostics_busy_probe() {
         Err(TransportError {
             code: "busy".to_owned(),
             message: "Settings dialog is open.".to_owned(),
-            details: json!({"reason": "settings_open"}),
+            details: Json::obj(vec![("reason".to_owned(), Json::from("settings_open"))]),
         })
     });
     let transport = FakeTransport {
@@ -425,9 +516,9 @@ fn diagnostics_busy_probe() {
     let (code, stdout, _) = run(&parsed(&["diagnostics"]), &transport, b"", Some(dir.path()));
     assert_eq!(code, 0);
     let value = envelope(&stdout);
-    assert_eq!(value["data"]["tray"]["running"], json!(false));
-    assert_eq!(value["data"]["tray"]["busy"], json!(true));
-    assert_eq!(value["data"]["tray"]["reason"], json!("settings_open"));
+    assert_eq!(value["data"]["tray"]["running"], Json::from(false));
+    assert_eq!(value["data"]["tray"]["busy"], Json::from(true));
+    assert_eq!(value["data"]["tray"]["reason"], Json::from("settings_open"));
 
     let transport = FakeTransport::failing("busy", "Settings dialog is open.");
     let (code, stdout, stderr) = run(
@@ -438,7 +529,7 @@ fn diagnostics_busy_probe() {
     );
     assert_eq!(code, 6);
     assert!(stdout.is_empty());
-    assert_eq!(envelope(&stderr)["error"]["code"], json!("busy"));
+    assert_eq!(envelope(&stderr)["error"]["code"], Json::from("busy"));
 }
 
 /// Missing data directory surfaces `file.error`, never a bare null.

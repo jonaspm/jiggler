@@ -1,8 +1,8 @@
 //! Global-shortcut registration thread and race-free suppression gate.
 //!
 //! The shortcut is registered against the worker thread's own message queue
-//! (`RegisterHotKey(NULL, ...)`), so it can never be consumed by winit's window
-//! procedure or by the Settings dialog's nested message loop.
+//! (`RegisterHotKey(NULL, ...)`), so it can never be consumed by the hidden
+//! window procedure or by the Settings dialog's nested message loop.
 
 use crate::hotkey::Hotkey;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -37,6 +37,21 @@ pub(crate) type PostFn = Arc<dyn Fn(u32, u32) -> bool + Send + Sync>;
 /// Opaque snapshot of the gate, stamped onto every forwarded press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyToken(u64);
+
+impl HotkeyToken {
+    /// The gate epoch carried by this token (travels in a Win32 `wParam`
+    /// to the UI thread; see `msg_loop::UiSink`).
+    pub fn epoch(&self) -> u64 {
+        self.0
+    }
+
+    /// Rebuild a token from its epoch (UI thread, after the Win32 hop).
+    /// The gate remains the authority: a forged/stale epoch simply fails
+    /// `HotkeyGate::is_current`, exactly like a stale real press.
+    pub(crate) fn from_epoch(epoch: u64) -> Self {
+        Self(epoch)
+    }
+}
 
 /// Suppression and epoch, guarded by one mutex so they are always read together.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +100,8 @@ impl HotkeyGate {
     }
 
     /// Invalidate outstanding tokens without changing suppression.
+    /// Test-only: production invalidation goes through suspend/resume.
+    #[cfg(test)]
     pub fn invalidate(&self) -> HotkeyToken {
         let mut state = lock(&self.state);
         state.epoch += 1;
@@ -92,6 +109,8 @@ impl HotkeyGate {
     }
 
     /// The token value `App` currently accepts.
+    /// Test-only: production checks go through `is_current`.
+    #[cfg(test)]
     pub fn current(&self) -> HotkeyToken {
         HotkeyToken(lock(&self.state).epoch)
     }
@@ -175,12 +194,12 @@ impl HotkeyController {
 
     /// Spawn the worker and wait until it is pumping.
     ///
-    /// `wrap` converts a gate token into the caller's event type, mirroring
-    /// `tray::forward_menu_events`. Fails only if the thread cannot be created
-    /// or does not report readiness within `APPLY_TIMEOUT`.
-    pub fn spawn<T: 'static + Send>(
-        proxy: winit::event_loop::EventLoopProxy<T>,
-        wrap: impl Fn(HotkeyToken) -> T + Send + Sync + 'static,
+    /// Presses are forwarded through the UI-thread sink (hidden-window
+    /// `PostMessageW`); the gate token travels by value. Fails only if the
+    /// thread cannot be created or does not report readiness within
+    /// `APPLY_TIMEOUT`.
+    pub(crate) fn spawn(
+        sink: Arc<dyn crate::msg_loop::UiSink>,
         gate: Arc<HotkeyGate>,
     ) -> Result<Self, String> {
         let requests = Arc::new(Mutex::new(RequestSlot::default()));
@@ -197,7 +216,7 @@ impl HotkeyController {
         let worker_id = Arc::clone(&published_id);
         let worker = std::thread::Builder::new()
             .name("jiggler-hotkey".to_owned())
-            .spawn(move || worker(proxy, wrap, gate, worker_requests, ready_tx, worker_id))
+            .spawn(move || worker(sink, gate, worker_requests, ready_tx, worker_id))
             .map_err(|error| format!("Could not start the shortcut thread: {error}"))?;
 
         match ready_rx.recv_timeout(APPLY_TIMEOUT) {
@@ -448,9 +467,8 @@ impl<R: HotkeyRegistrar> RequestServicer<R> {
 }
 
 /// Message pump for the registration thread.
-fn worker<T: 'static + Send>(
-    proxy: winit::event_loop::EventLoopProxy<T>,
-    wrap: impl Fn(HotkeyToken) -> T + Send + Sync + 'static,
+fn worker(
+    sink: Arc<dyn crate::msg_loop::UiSink>,
     gate: Arc<HotkeyGate>,
     requests: Arc<Mutex<RequestSlot>>,
     ready: mpsc::SyncSender<u32>,
@@ -477,8 +495,9 @@ fn worker<T: 'static + Send>(
             WM_HOTKEY if message.wParam as i32 == HOTKEY_ID => {
                 if let Some(token) = gate.press_token() {
                     // The gate lock is already released, so forwarding never
-                    // blocks a concurrent `suspend`.
-                    let _ = proxy.send_event(wrap(token));
+                    // blocks a concurrent `suspend`. Sink failure = drop,
+                    // same as the old ignored proxy-send error.
+                    sink.hotkey(token);
                 }
             }
             WM_APPLY => servicer.service(&requests, None),

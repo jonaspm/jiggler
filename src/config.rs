@@ -1,7 +1,6 @@
 //! Persistent configuration loading, validation, and atomic saving.
 
 use crate::hotkey::Hotkey;
-use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -20,8 +19,7 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 ///
 /// Missing fields use defaults so a partially written but valid TOML file remains
 /// usable. Values are still validated after deserialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     /// Milliseconds between injected relative movements.
     pub interval_ms: u64,
@@ -111,7 +109,7 @@ pub fn load_from(path: &Path) -> LoadedConfig {
         }
     };
 
-    let config: Config = match toml::from_str(text) {
+    let config: Config = match parse_config_text(text) {
         Ok(config) => config,
         Err(error) => {
             return LoadedConfig {
@@ -147,8 +145,7 @@ impl Config {
                 .map_err(|error| format!("Could not create settings folder: {error}"))?;
         }
 
-        let mut text =
-            toml::to_string(self).map_err(|error| format!("Could not encode settings: {error}"))?;
+        let mut text = encode_config(self);
         if !text.ends_with('\n') {
             text.push('\n');
         }
@@ -162,6 +159,226 @@ impl Config {
             return Err(format!("Could not replace settings file: {error}"));
         }
         Ok(())
+    }
+}
+
+/// Encode a config in the exact four-line format the app has always written
+/// (`config.toml`): field order and spelling are byte-identical to the old
+/// `toml::to_string` output, so existing files and fixtures are untouched.
+/// The hotkey text is canonical (never contains `"` or `\`), but escapes are
+/// applied defensively anyway.
+pub(crate) fn encode_config(config: &Config) -> String {
+    let mut text = String::new();
+    text.push_str(&format!("interval_ms = {}\n", config.interval_ms));
+    text.push_str(&format!("move_x = {}\n", config.move_x));
+    text.push_str(&format!("move_y = {}\n", config.move_y));
+    let hotkey = config
+        .hotkey
+        .format()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    text.push_str(&format!("hotkey = \"{hotkey}\"\n"));
+    text
+}
+
+/// Parse the documented four-key subset of TOML that `config.toml` uses.
+///
+/// Deliberately strict (design section 3.3): blank lines and `#` comments,
+/// `key = value` lines only; the four known keys only (an unknown key is a
+/// parse error, unlike the old serde behavior that silently ignored typos);
+/// duplicate keys are errors; integers are bare decimal (no sign for
+/// `interval_ms`, optional `-` for axes, no floats/quotes); `hotkey` is a
+/// double-quoted string (`\"`/`\\` escapes) or a single-quoted literal
+/// string, passed through `Hotkey::parse` so its error messages (e.g.
+/// "must include ...") reach the warning verbatim. Missing keys keep the
+/// field-wise defaults, matching the old `#[serde(default)]` semantics.
+/// Trailing comments after a value are allowed.
+pub(crate) fn parse_config_text(text: &str) -> Result<Config, String> {
+    let mut config = Config::default();
+    let mut seen_interval = false;
+    let mut seen_move_x = false;
+    let mut seen_move_y = false;
+    let mut seen_hotkey = false;
+
+    for (index, raw_line) in text.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(eq) = line.find('=') else {
+            return Err(format!(
+                "expected `key = value` on line {line_number}: {line:?}"
+            ));
+        };
+        let key = line[..eq].trim();
+        let value = line[eq + 1..].trim();
+        match key {
+            "interval_ms" => {
+                if seen_interval {
+                    return Err(format!(
+                        "duplicate key \"interval_ms\" on line {line_number}"
+                    ));
+                }
+                seen_interval = true;
+                config.interval_ms = parse_unsigned(value, key, line_number)?;
+            }
+            "move_x" => {
+                if seen_move_x {
+                    return Err(format!("duplicate key \"move_x\" on line {line_number}"));
+                }
+                seen_move_x = true;
+                config.move_x = parse_signed(value, key, line_number)?;
+            }
+            "move_y" => {
+                if seen_move_y {
+                    return Err(format!("duplicate key \"move_y\" on line {line_number}"));
+                }
+                seen_move_y = true;
+                config.move_y = parse_signed(value, key, line_number)?;
+            }
+            "hotkey" => {
+                if seen_hotkey {
+                    return Err(format!("duplicate key \"hotkey\" on line {line_number}"));
+                }
+                seen_hotkey = true;
+                let text_value = parse_hotkey_value(value, line_number)?;
+                // Hotkey::parse errors pass through verbatim so the warning
+                // keeps the established wording (tests pin "must include").
+                config.hotkey = Hotkey::parse(&text_value)?;
+            }
+            other => {
+                return Err(format!("unknown key \"{other}\" on line {line_number}"));
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// Strip a trailing `# comment` that begins outside any quoted string.
+/// Used only for integer values, whose texts never contain quotes; the scan
+/// is quote-aware anyway so the rule stays uniform and obvious. A `#`
+/// immediately after the digits (`1000#comment`) also starts the comment,
+/// matching TOML.
+fn strip_trailing_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, byte) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_quotes = true,
+            b'#' => return value[..index].trim_end(),
+            _ => {}
+        }
+    }
+    value
+}
+
+/// TOML digit-group validation: digits with single `_` separators between
+/// digits (`1_000` valid; `_1`, `1_`, `1__0` invalid). Returns the cleaned
+/// digit string, or `None` when the shape is wrong.
+fn digit_group(value: &str) -> Option<String> {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        || !value.as_bytes()[0].is_ascii_digit()
+        || !value.as_bytes()[value.len() - 1].is_ascii_digit()
+        || value.contains("__")
+    {
+        None
+    } else {
+        Some(value.replace('_', ""))
+    }
+}
+
+/// Parse a bare unsigned decimal: digits with optional `_` separators and
+/// an optional leading `+` (TOML-valid forms written before the hand
+/// parser). No `-`, float, or quotes.
+fn parse_unsigned(value: &str, key: &str, line_number: usize) -> Result<u64, String> {
+    let value = strip_trailing_comment(value);
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    let Some(cleaned) = digit_group(digits) else {
+        return Err(format!(
+            "\"{key}\" must be an unsigned integer on line {line_number}"
+        ));
+    };
+    cleaned
+        .parse::<u64>()
+        .map_err(|_| format!("\"{key}\" is out of range on line {line_number}"))
+}
+
+/// Parse a bare signed decimal: optional `+`/`-`, then digit groups as
+/// above (`+2` and `1_0` are TOML-valid and accepted for compat).
+fn parse_signed(value: &str, key: &str, line_number: usize) -> Result<i32, String> {
+    let value = strip_trailing_comment(value);
+    let (negative, digits) = if let Some(rest) = value.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = value.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, value)
+    };
+    let Some(cleaned) = digit_group(digits) else {
+        return Err(format!(
+            "\"{key}\" must be an integer on line {line_number}"
+        ));
+    };
+    let signed = if negative {
+        format!("-{cleaned}")
+    } else {
+        cleaned
+    };
+    signed
+        .parse::<i32>()
+        .map_err(|_| format!("\"{key}\" is out of range on line {line_number}"))
+}
+
+/// Parse the `hotkey` value: a double-quoted string (`\"`/`\\` escapes
+/// only) or a single-quoted literal string (TOML literal-string compat).
+/// Anything after the closing quote must be whitespace and/or a comment.
+fn parse_hotkey_value(value: &str, line_number: usize) -> Result<String, String> {
+    let err = |what: &str| format!("\"hotkey\" {what} on line {line_number}");
+    if let Some(rest) = value.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        loop {
+            match chars.next() {
+                None => return Err(err("has an unterminated string")),
+                Some('"') => break,
+                Some('\\') => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    _ => return Err(err("has an invalid escape in its string")),
+                },
+                Some(other) => out.push(other),
+            }
+        }
+        let remainder: String = chars.collect();
+        let remainder = remainder.trim();
+        if !remainder.is_empty() && !remainder.starts_with('#') {
+            return Err(err("has trailing characters after its string"));
+        }
+        Ok(out)
+    } else if let Some(rest) = value.strip_prefix('\'') {
+        let Some(end) = rest.find('\'') else {
+            return Err(err("has an unterminated string"));
+        };
+        let remainder = rest[end + 1..].trim();
+        if !remainder.is_empty() && !remainder.starts_with('#') {
+            return Err(err("has trailing characters after its string"));
+        }
+        Ok(rest[..end].to_owned())
+    } else {
+        Err(err("must be a quoted string"))
     }
 }
 
