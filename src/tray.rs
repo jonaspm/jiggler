@@ -36,17 +36,22 @@ const MENU_ID_TOGGLE: usize = 1001;
 const MENU_ID_SETTINGS: usize = 1002;
 /// See `MENU_ID_TOGGLE`.
 const MENU_ID_QUIT: usize = 1003;
+/// See `MENU_ID_TOGGLE`.
+const MENU_ID_ABOUT: usize = 1004;
 
 /// One tray context-menu selection. Carried from the wndproc (where
 /// `TrackPopupMenu` runs synchronously) to `App` through the UI event
 /// queue — or intercepted synchronously for Settings (see
-/// `settings::intercept_menu_action`).
+/// `settings::intercept_menu_action`). About is queued like Toggle;
+/// `App` focuses the existing window instead of opening a second one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     /// Turn jiggling on or off (label reflects current state).
     Toggle,
     /// Open the Settings dialog.
     Settings,
+    /// Open the About dialog.
+    About,
     /// Exit the process.
     Quit,
 }
@@ -240,10 +245,12 @@ pub(crate) fn show_menu(hwnd: HWND, enabled: bool) -> Option<MenuAction> {
     let result = unsafe {
         let toggle_label = crate::platform::to_wide(state_action_label(enabled));
         let settings_label = crate::platform::to_wide("Settings...");
+        let about_label = crate::platform::to_wide("About...");
         let quit_label = crate::platform::to_wide("Quit");
         let ok = AppendMenuW(menu, MF_STRING, MENU_ID_TOGGLE, toggle_label.as_ptr()) != 0
             && AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) != 0
             && AppendMenuW(menu, MF_STRING, MENU_ID_SETTINGS, settings_label.as_ptr()) != 0
+            && AppendMenuW(menu, MF_STRING, MENU_ID_ABOUT, about_label.as_ptr()) != 0
             && AppendMenuW(menu, MF_STRING, MENU_ID_QUIT, quit_label.as_ptr()) != 0;
         if !ok {
             None
@@ -260,12 +267,7 @@ pub(crate) fn show_menu(hwnd: HWND, enabled: bool) -> Option<MenuAction> {
                 hwnd,
                 std::ptr::null(),
             );
-            match command as usize {
-                MENU_ID_TOGGLE => Some(MenuAction::Toggle),
-                MENU_ID_SETTINGS => Some(MenuAction::Settings),
-                MENU_ID_QUIT => Some(MenuAction::Quit),
-                _ => None,
-            }
+            menu_action_for_id(command as usize)
         }
     };
     unsafe {
@@ -299,6 +301,19 @@ fn apply_enabled_state(
         (Err(error), Ok(())) => Err(error),
         (Ok(()), Err(error)) => Err(error),
         (Err(icon_error), Err(tooltip_error)) => Err(format!("{icon_error}; {tooltip_error}")),
+    }
+}
+
+/// Map a `TrackPopupMenu` command id to its action (`None` for
+/// separators/unknown ids). Pure seam so the mapping is unit-testable
+/// without showing a real menu.
+fn menu_action_for_id(command: usize) -> Option<MenuAction> {
+    match command {
+        MENU_ID_TOGGLE => Some(MenuAction::Toggle),
+        MENU_ID_SETTINGS => Some(MenuAction::Settings),
+        MENU_ID_ABOUT => Some(MenuAction::About),
+        MENU_ID_QUIT => Some(MenuAction::Quit),
+        _ => None,
     }
 }
 
@@ -460,6 +475,20 @@ mod tests {
     fn state_labels_are_exact() {
         assert_eq!(state_action_label(false), "Turn On");
         assert_eq!(state_action_label(true), "Turn Off");
+    }
+
+    /// Every menu command id maps to its action; unknown ids map to none.
+    #[test]
+    fn menu_ids_map_to_actions() {
+        assert_eq!(menu_action_for_id(MENU_ID_TOGGLE), Some(MenuAction::Toggle));
+        assert_eq!(
+            menu_action_for_id(MENU_ID_SETTINGS),
+            Some(MenuAction::Settings)
+        );
+        assert_eq!(menu_action_for_id(MENU_ID_ABOUT), Some(MenuAction::About));
+        assert_eq!(menu_action_for_id(MENU_ID_QUIT), Some(MenuAction::Quit));
+        assert_eq!(menu_action_for_id(0), None);
+        assert_eq!(menu_action_for_id(9999), None);
     }
 
     /// Hover tooltips state the exact runtime state for every menu action.

@@ -17,10 +17,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, TranslateMessage, CW_USEDEFAULT, MSG,
-    PM_REMOVE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_TOOLWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsDialogMessageW,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    TranslateMessage, CW_USEDEFAULT, MSG, PM_REMOVE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 /// Posted IPC job pointer message (`lParam` = `Box<IpcJob>` raw pointer).
@@ -530,6 +530,18 @@ fn run_loop(app: &mut crate::app::App, timer: HANDLE) -> Result<(), String> {
                 note_quit();
                 quit = true;
                 break;
+            }
+            // Modeless About dialog: route its messages through the
+            // dialog manager (Tab/Enter/Esc, default button) exactly
+            // like the Settings nested pump does. Esc can destroy the
+            // window synchronously inside the call; the TLS handle is
+            // re-read per message, so `continue` stays safe.
+            let about_hwnd = crate::about::active_hwnd();
+            if !about_hwnd.is_null()
+                && crate::about::owns(message.hwnd)
+                && unsafe { IsDialogMessageW(about_hwnd, &message) } != 0
+            {
+                continue;
             }
             unsafe {
                 TranslateMessage(&message);

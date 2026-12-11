@@ -7,6 +7,7 @@
 // integration tests (tests/) and main.rs import cli/config/hotkey/ipc/
 // json/platform/scheduler plus the `run` re-export below; everything else
 // is crate-internal (Step 7 hygiene, Addendum D).
+pub(crate) mod about;
 pub(crate) mod app;
 pub mod cli;
 pub(crate) mod cli_parse;
