@@ -39,11 +39,16 @@ const ID_MOVE_Y: i32 = 102;
 const ID_ERROR: i32 = 103;
 const ID_HOTKEY: i32 = 104;
 const ID_HOTKEY_CLEAR: i32 = 105;
+const ID_LBL_INTERVAL: i32 = 110;
+const ID_LBL_MOVE_X: i32 = 111;
+const ID_LBL_MOVE_Y: i32 = 112;
+const ID_LBL_HOTKEY: i32 = 113;
+const ID_LBL_HOTKEY_HINT: i32 = 114;
 const ID_SAVE: i32 = IDOK;
 const ID_CANCEL: i32 = IDCANCEL;
 const SETTINGS_CLASS: &str = "JigglerSettingsDialog";
 const SETTINGS_TITLE: &str = "Jiggler Settings";
-const DIALOG_WIDTH: i32 = 420;
+const DIALOG_WIDTH: i32 = 500;
 const DIALOG_HEIGHT: i32 = 340;
 
 thread_local! {
@@ -281,39 +286,64 @@ fn register_dialog_class(
 
 /// Create labels, edit controls, inline error text, and action buttons.
 fn build_controls(hwnd: HWND, config: &Config) -> Result<(), String> {
+    // Label boxes carry ~60% headroom over their measured text extent in the
+    // dialog font, and every label gets that same font below (see the
+    // WM_SETFONT loop). A STATIC without a font falls back to the parent's
+    // larger system font, overflows its box, wraps, and clips.
     create_control(
         hwnd,
-        ControlSpec::label("Interval (milliseconds, 100-300000):", 20, 24, 230, 20, 0),
+        ControlSpec::label(
+            "Interval (milliseconds, 100-300000):",
+            20,
+            23,
+            280,
+            24,
+            ID_LBL_INTERVAL,
+        ),
     )?;
     create_control(
         hwnd,
-        ControlSpec::edit(&config.interval_ms.to_string(), 250, 20, ID_INTERVAL),
+        ControlSpec::edit(&config.interval_ms.to_string(), 310, 20, ID_INTERVAL),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label("Horizontal movement (pixels, 0-100):", 20, 64, 230, 20, 0),
+        ControlSpec::label(
+            "Horizontal movement (pixels, 0-100):",
+            20,
+            63,
+            280,
+            24,
+            ID_LBL_MOVE_X,
+        ),
     )?;
     create_control(
         hwnd,
-        ControlSpec::edit(&config.move_x.to_string(), 250, 60, ID_MOVE_X),
+        ControlSpec::edit(&config.move_x.to_string(), 310, 60, ID_MOVE_X),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label("Vertical movement (pixels, 0-100):", 20, 104, 230, 20, 0),
+        ControlSpec::label(
+            "Vertical movement (pixels, 0-100):",
+            20,
+            103,
+            280,
+            24,
+            ID_LBL_MOVE_Y,
+        ),
     )?;
     create_control(
         hwnd,
-        ControlSpec::edit(&config.move_y.to_string(), 250, 100, ID_MOVE_Y),
+        ControlSpec::edit(&config.move_y.to_string(), 310, 100, ID_MOVE_Y),
     )?;
     create_control(
         hwnd,
         ControlSpec::label(
             "Shortcut (Ctrl, Alt, Shift or Win + key):",
             20,
-            144,
-            230,
-            20,
-            0,
+            143,
+            280,
+            24,
+            ID_LBL_HOTKEY,
         ),
     )?;
     // The capture control is read-only so typing, paste, and drag-drop cannot
@@ -321,7 +351,7 @@ fn build_controls(hwnd: HWND, config: &Config) -> Result<(), String> {
     let hotkey_text = config.hotkey.format();
     let capture = create_control(
         hwnd,
-        ControlSpec::capture(&hotkey_text, 250, 140, ID_HOTKEY),
+        ControlSpec::capture(&hotkey_text, 310, 140, ID_HOTKEY),
     )?;
     unsafe { SendMessageW(capture, EM_SETREADONLY, 1, 0) };
     install_capture_subclass(capture)?;
@@ -330,22 +360,27 @@ fn build_controls(hwnd: HWND, config: &Config) -> Result<(), String> {
         ControlSpec::label(
             "Press a key combination. Clear disables it.",
             20,
-            176,
-            280,
-            20,
-            0,
+            175,
+            360,
+            24,
+            ID_LBL_HOTKEY_HINT,
         ),
     )?;
     create_control(
         hwnd,
-        ControlSpec::button("Clear", 310, 172, ID_HOTKEY_CLEAR),
+        ControlSpec::button("Clear", 390, 172, ID_HOTKEY_CLEAR),
     )?;
-    create_control(hwnd, ControlSpec::label("", 20, 205, 380, 40, ID_ERROR))?;
-    create_control(hwnd, ControlSpec::button("Save", 210, 265, ID_SAVE))?;
-    create_control(hwnd, ControlSpec::button("Cancel", 310, 265, ID_CANCEL))?;
+    create_control(hwnd, ControlSpec::label("", 20, 205, 460, 40, ID_ERROR))?;
+    create_control(hwnd, ControlSpec::button("Save", 290, 265, ID_SAVE))?;
+    create_control(hwnd, ControlSpec::button("Cancel", 390, 265, ID_CANCEL))?;
 
     let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     for id in [
+        ID_LBL_INTERVAL,
+        ID_LBL_MOVE_X,
+        ID_LBL_MOVE_Y,
+        ID_LBL_HOTKEY,
+        ID_LBL_HOTKEY_HINT,
         ID_INTERVAL,
         ID_MOVE_X,
         ID_MOVE_Y,
@@ -1338,6 +1373,73 @@ mod tests {
                 0,
                 "claiming every key would make the dialog impossible to leave"
             );
+        });
+    }
+
+    /// Labels must carry the dialog font and fit their boxes beside their fields.
+    ///
+    /// Regression: labels without `WM_SETFONT` used the parent's larger system
+    /// font, overflowed the 230px boxes, wrapped, and clipped mid-text.
+    #[test]
+    fn labels_fit_beside_their_fields() {
+        use windows_sys::Win32::Foundation::SIZE;
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_GETFONT};
+        with_dialog_controls(|hwnd| {
+            for (label_id, field_id) in [
+                (ID_LBL_INTERVAL, ID_INTERVAL),
+                (ID_LBL_MOVE_X, ID_MOVE_X),
+                (ID_LBL_MOVE_Y, ID_MOVE_Y),
+                (ID_LBL_HOTKEY, ID_HOTKEY),
+                (ID_LBL_HOTKEY_HINT, ID_HOTKEY_CLEAR),
+            ] {
+                let label = unsafe { GetDlgItem(hwnd, label_id) };
+                let field = unsafe { GetDlgItem(hwnd, field_id) };
+                assert!(!label.is_null(), "label {label_id} missing");
+                assert!(!field.is_null(), "field {field_id} missing");
+
+                let font = unsafe { SendMessageW(label, WM_GETFONT, 0, 0) };
+                assert_ne!(
+                    font, 0,
+                    "label {label_id} must have the explicit dialog font"
+                );
+
+                let mut rect = RECT::default();
+                assert_ne!(unsafe { GetWindowRect(label, &mut rect) }, 0);
+                let mut field_rect = RECT::default();
+                assert_ne!(unsafe { GetWindowRect(field, &mut field_rect) }, 0);
+                assert!(
+                    rect.right <= field_rect.left,
+                    "label {label_id} overlaps field {field_id}"
+                );
+
+                let text = control_text(hwnd, label_id).unwrap();
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let dc = unsafe { GetDC(label) };
+                assert!(!dc.is_null());
+                let old = unsafe { SelectObject(dc, font as _) };
+                let mut size = SIZE::default();
+                unsafe {
+                    GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size);
+                }
+                unsafe { SelectObject(dc, old) };
+                unsafe { ReleaseDC(label, dc) };
+
+                assert!(
+                    size.cx <= rect.right - rect.left,
+                    "label {label_id} text {text:?} extent {}px exceeds box {}px",
+                    size.cx,
+                    rect.right - rect.left
+                );
+                assert!(
+                    size.cy <= rect.bottom - rect.top,
+                    "label {label_id} text {text:?} extent {}px exceeds box {}px",
+                    size.cy,
+                    rect.bottom - rect.top
+                );
+            }
         });
     }
 
