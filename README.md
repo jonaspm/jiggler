@@ -26,7 +26,7 @@ Optional per-user installer (`install.ps1` in the repository root; Windows Power
 Paste this one line into PowerShell to download and run the installer — no clone needed (installs the latest release and prompts to launch at the end):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "Invoke-RestMethod https://raw.githubusercontent.com/jonaspm/jiggler/main/install.ps1 | Invoke-Expression"
+Invoke-RestMethod https://raw.githubusercontent.com/jonaspm/jiggler/main/install.ps1 -OutFile "$env:TEMP\jiggler-install.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\jiggler-install.ps1"
 ```
 
 From a cloned repository, the same installer can also be run locally, pinned to a specific release, or pointed at a locally built binary:
