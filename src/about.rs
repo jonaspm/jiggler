@@ -51,8 +51,8 @@ const ID_LINK: i32 = 207;
 const ID_COMMIT: i32 = 208;
 const ABOUT_CLASS: &str = "JigglerAboutDialog";
 const ABOUT_TITLE: &str = "About Jiggler";
-const DIALOG_WIDTH: i32 = 420;
-const DIALOG_HEIGHT: i32 = 300;
+const DIALOG_WIDTH: i32 = 480;
+const DIALOG_HEIGHT: i32 = 320;
 
 thread_local! {
     static ABOUT_HWND: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
@@ -296,36 +296,40 @@ fn register_dialog_class(
 fn build_controls(hwnd: HWND) -> Result<(), String> {
     let version = version_text();
     let commit = commit_text();
+    // Boxes carry headroom over the measured text extent (24px tall,
+    // link 360px wide inside a 480px dialog): larger system text
+    // scales overflowed the tighter 420x300 layout and clipped the
+    // commit line and link.
     create_control(
         hwnd,
-        ControlSpec::label(&version, 20, 18, 380, 24, ID_VERSION),
+        ControlSpec::label(&version, 20, 16, 440, 26, ID_VERSION),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(&commit, 20, 42, 380, 18, ID_COMMIT),
+        ControlSpec::label(&commit, 20, 44, 440, 24, ID_COMMIT),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(BLURB_LINE_1, 20, 62, 380, 22, ID_BLURB_1),
+        ControlSpec::label(BLURB_LINE_1, 20, 72, 440, 24, ID_BLURB_1),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(BLURB_LINE_2, 20, 84, 380, 22, ID_BLURB_2),
+        ControlSpec::label(BLURB_LINE_2, 20, 96, 440, 24, ID_BLURB_2),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(LICENSE_LINE, 20, 118, 380, 22, ID_LICENSE),
+        ControlSpec::label(LICENSE_LINE, 20, 130, 440, 24, ID_LICENSE),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(COPYRIGHT_LINE, 20, 140, 380, 22, ID_COPYRIGHT),
+        ControlSpec::label(COPYRIGHT_LINE, 20, 154, 440, 24, ID_COPYRIGHT),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label("Project:", 20, 176, 65, 22, ID_PROJECT_LABEL),
+        ControlSpec::label("Project:", 20, 188, 65, 24, ID_PROJECT_LABEL),
     )?;
-    create_control(hwnd, ControlSpec::link(REPO_URL, 85, 176, 315, 22))?;
-    create_control(hwnd, ControlSpec::button("OK", 310, 215, IDOK))?;
+    create_control(hwnd, ControlSpec::link(REPO_URL, 85, 188, 360, 24))?;
+    create_control(hwnd, ControlSpec::button("OK", 370, 234, IDOK))?;
 
     // Every control gets the dialog font explicitly; without it a
     // STATIC falls back to the parent's larger system font and clips
@@ -626,12 +630,72 @@ mod tests {
         );
         assert_eq!(control_text(hwnd, ID_COMMIT), commit_text());
 
+        // Every label's rendered text must fit inside its own box in
+        // both dimensions (Settings `labels_fit_beside_their_fields`
+        // pattern). The commit line was 18px tall and clipped; the
+        // link box ran to the client edge and clipped its tail.
+        {
+            use windows_sys::Win32::Foundation::SIZE;
+            use windows_sys::Win32::Graphics::Gdi::{
+                GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::WM_GETFONT;
+            for id in [
+                ID_VERSION,
+                ID_COMMIT,
+                ID_BLURB_1,
+                ID_BLURB_2,
+                ID_LICENSE,
+                ID_COPYRIGHT,
+                ID_PROJECT_LABEL,
+                ID_LINK,
+            ] {
+                let control = unsafe { GetDlgItem(hwnd, id) };
+                assert!(!control.is_null(), "control {id} missing");
+                let font = unsafe { SendMessageW(control, WM_GETFONT, 0, 0) };
+                assert_ne!(font, 0, "control {id} lacks the explicit dialog font");
+                let text = control_text(hwnd, id);
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let dc = unsafe { GetDC(control) };
+                assert!(!dc.is_null());
+                let old = unsafe { SelectObject(dc, font as _) };
+                let mut size = SIZE::default();
+                unsafe { GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size) };
+                unsafe { SelectObject(dc, old) };
+                unsafe { ReleaseDC(control, dc) };
+                let mut rect = RECT::default();
+                assert_ne!(unsafe { GetWindowRect(control, &mut rect) }, 0);
+                assert!(
+                    size.cx <= rect.right - rect.left,
+                    "control {id} text {text:?} extent {}px exceeds box {}px",
+                    size.cx,
+                    rect.right - rect.left
+                );
+                assert!(
+                    size.cy <= rect.bottom - rect.top,
+                    "control {id} text {text:?} extent {}px exceeds box {}px",
+                    size.cy,
+                    rect.bottom - rect.top
+                );
+            }
+        }
+
         let mut client = RECT::default();
         let mut origin = POINT::default();
         assert_ne!(unsafe { GetClientRect(hwnd, &mut client) }, 0);
         assert_ne!(unsafe { ClientToScreen(hwnd, &mut origin) }, 0);
         let mut bounds = Vec::new();
-        for id in [IDOK, ID_LINK, ID_COMMIT] {
+        for id in [
+            ID_VERSION,
+            ID_COMMIT,
+            ID_BLURB_1,
+            ID_BLURB_2,
+            ID_LICENSE,
+            ID_COPYRIGHT,
+            ID_PROJECT_LABEL,
+            ID_LINK,
+            IDOK,
+        ] {
             let control = unsafe { GetDlgItem(hwnd, id) };
             assert!(!control.is_null(), "control {id} missing");
             let mut rect = RECT::default();
