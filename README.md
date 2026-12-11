@@ -10,7 +10,7 @@ Supported platform: **Windows 10/11 x64**, built with stable Rust and the MSVC t
 
 ## Features
 
-- **System tray control:** Toggle jiggling from the tray icon menu (**Turn On**/**Turn Off**, **Settings...**, **Quit**). The icon and tooltip reflect the current state, and the app always starts OFF.
+- **System tray control:** Toggle jiggling from the tray icon menu (**Turn On**/**Turn Off**, **Settings...**, **About...**, **Quit**). The icon and tooltip reflect the current state, and the app always starts OFF.
 - **Configurable movement:** Set the pulse interval (`100..=300000` ms, default `1000`) and horizontal/vertical movement (`0..=100` px, default `2` px each) in Settings. Pulses alternate direction, so the pointer oscillates instead of steadily drifting.
 - **Global keyboard shortcut:** Toggle jiggling from anywhere with a configurable shortcut (default `Ctrl+Alt+J`). Capture a new combination with press-to-capture in Settings, or clear it to disable the shortcut entirely. Holding the shortcut down toggles only once.
 - **Persistent settings:** Settings are stored in `%LOCALAPPDATA%\Jiggler\config.toml` and saved atomically. A missing file uses defaults silently; an invalid or corrupt file is preserved untouched while defaults are used for that launch.
@@ -79,6 +79,7 @@ The context menu contains exactly:
 
 - **Turn On** when OFF, or **Turn Off** when ON
 - **Settings...**
+- **About...**
 - **Quit**
 
 Turning ON injects a positive pulse immediately, then alternates `(+move_x, +move_y)` and `(-move_x, -move_y)` at the configured interval. Turning OFF stops further pulses. The tray icon and tooltip show the current state.
@@ -118,6 +119,10 @@ hotkey = "Ctrl+Alt+J"
 ```
 
 A missing file uses defaults silently. Invalid or corrupt configuration is **not overwritten**: Jiggler preserves the original file, shows a warning, and uses defaults for that launch. Saving valid settings atomically replaces the file. The file format is a strict four-key subset (`interval_ms`, `move_x`, `move_y`, `hotkey`, with `#` comments allowed). Common TOML spellings still load (underscore digit separators like `1_000`, a leading `+` on integers, `#` comments with or without a preceding space). Forms that are **no longer accepted** (treated as corrupt: warning + defaults, file preserved): unknown or duplicated keys (previously silently ignored), `[section]` headers, a leading byte-order mark, floats, and quoted numbers.
+
+## About
+
+**About...** opens a small native dialog showing the app name and version, the short git commit hash the binary was built from (small gray text under the version), a one-line description, the MIT license and copyright line, and a clickable link to the project page (`https://github.com/jonaspm/jiggler`). Unlike Settings, the About dialog is read-only and modeless: jiggling keeps running on schedule while it is open, and opening it again just brings the existing window to the front.
 
 ## Keyboard shortcut
 

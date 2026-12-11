@@ -279,6 +279,10 @@ impl App {
             return; // no gate change: the dialog already suspended it
         }
 
+        // About is modeless and would stay visible/clickable behind
+        // this modal dialog if left open; close it first.
+        crate::about::close_existing();
+
         let was_enabled = self.enabled;
         let previous_hotkey = self.config.hotkey; // what the OS currently holds
         self.settings_open = true;
@@ -347,6 +351,17 @@ impl App {
             if let Some(pulse) = self.scheduler.start(Instant::now()) {
                 self.inject(pulse);
             }
+        }
+    }
+
+    /// Open (or focus) the modeless About dialog. Unlike Settings it
+    /// suspends nothing: the scheduler keeps pulsing, the hotkey gate
+    /// stays live, and IPC keeps answering while it is up.
+    fn open_about(&mut self) {
+        if let Err(error) = crate::about::open(self.parent_hwnd(), &self.diagnostics) {
+            self.diagnostics
+                .error(format!("About dialog failed: {error}"));
+            platform::show_error("About Jiggler", &error);
         }
     }
 
@@ -619,7 +634,14 @@ impl App {
                 self.open_settings();
                 false
             }
+            crate::tray::MenuAction::About => {
+                self.open_about();
+                false
+            }
             crate::tray::MenuAction::Quit => {
+                // The modeless About window must not outlive the hidden
+                // owner window destroyed during loop cleanup.
+                crate::about::close_existing();
                 self.scheduler.stop();
                 self.diagnostics.info("Quit requested");
                 true
