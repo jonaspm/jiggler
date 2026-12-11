@@ -31,7 +31,7 @@
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1   (latest release + prompt)
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -NoLaunch
+    powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 1.2.3 -NoLaunch
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -SourcePath .\target\x86_64-pc-windows-msvc\release\jiggler.exe -NoLaunch
 .EXAMPLE
@@ -284,7 +284,7 @@ function Resolve-Release {
         $ver = $RequestedVersion
         if ($ver.StartsWith('v')) { $ver = $ver.Substring(1) }
         if ($ver -notmatch '^\d+\.\d+\.\d+$') {
-            throw "Invalid version '$RequestedVersion'. Use strict X.Y.Z (optionally prefixed with v), for example -Version 0.2.0."
+            throw "Invalid version '$RequestedVersion'. Use strict X.Y.Z (optionally prefixed with v), for example -Version 1.2.3."
         }
         $exeAsset = "jiggler-v$ver-x86_64-pc-windows-msvc.exe"
         return [PSCustomObject]@{ Version = $ver; Tag = "v$ver"; ExeAssetName = $exeAsset; ShaAssetName = "$exeAsset.sha256"; ExeUrl = "https://github.com/$Repo/releases/download/v$ver/$exeAsset"; ShaUrl = "https://github.com/$Repo/releases/download/v$ver/$exeAsset.sha256" }
@@ -300,7 +300,7 @@ function Resolve-Release {
             try { $statusCode = [int]$_.Exception.StatusCode } catch { $statusCode = $null }
         }
         if ($statusCode -eq 403 -or $_.Exception.Message -like '*rate limit*') {
-            throw "GitHub rate limit while resolving the latest Jiggler release. Retry later or pass an explicit version, for example -Version 0.2.0. ($($_.Exception.Message))"
+            throw "GitHub rate limit while resolving the latest Jiggler release. Retry later or pass an explicit version, for example -Version 1.2.3. ($($_.Exception.Message))"
         }
         throw "Failed to query the latest Jiggler release from '$apiUrl': $($_.Exception.Message)"
     }
@@ -680,7 +680,7 @@ try {
             $versionClean = $Version
             if ($versionClean.StartsWith('v')) { $versionClean = $versionClean.Substring(1) }
             if ($versionClean -notmatch '^\d+\.\d+\.\d+$') {
-                throw "Invalid -Version '$Version'. Use strict X.Y.Z (optionally prefixed with v), for example -Version 0.2.0."
+                throw "Invalid -Version '$Version'. Use strict X.Y.Z (optionally prefixed with v), for example -Version 1.2.3."
             }
         }
         # Validate local source up front: resolvable, .exe, non-empty, MZ

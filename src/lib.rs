@@ -28,3 +28,7 @@ pub(crate) mod settings;
 pub(crate) mod tray;
 
 pub use app::run;
+
+/// Crate version from `Cargo.toml` — the single source for the version
+/// reported by the CLI, status payloads, and the About dialog.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

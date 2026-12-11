@@ -64,10 +64,10 @@ thread_local! {
     static ABOUT_DIAGNOSTICS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Title line, e.g. `Jiggler v0.3.0`. Version comes from the crate
+/// Title line, e.g. `Jiggler v<version>`. Version comes from the crate
 /// version, the same source as the CLI `--version` and status payloads.
 fn version_text() -> String {
-    format!("Jiggler v{}", env!("CARGO_PKG_VERSION"))
+    format!("Jiggler v{}", crate::VERSION)
 }
 
 /// Small gray line under the version: the short git commit the binary
@@ -572,10 +572,7 @@ mod tests {
     /// Displayed text is exactly the crate version, MIT line, and repo URL.
     #[test]
     fn about_text_is_exact() {
-        assert_eq!(
-            version_text(),
-            format!("Jiggler v{}", env!("CARGO_PKG_VERSION"))
-        );
+        assert_eq!(version_text(), format!("Jiggler v{}", crate::VERSION));
         assert_eq!(REPO_URL, "https://github.com/jonaspm/jiggler");
         assert_eq!(LICENSE_LINE, "Licensed under the MIT License.");
         assert_eq!(COPYRIGHT_LINE, "Copyright (c) 2026 Jonas Perusquia Morales");
@@ -626,7 +623,7 @@ mod tests {
         assert_eq!(control_text(hwnd, ID_LINK), REPO_URL);
         assert_eq!(
             control_text(hwnd, ID_VERSION),
-            format!("Jiggler v{}", env!("CARGO_PKG_VERSION"))
+            format!("Jiggler v{}", crate::VERSION)
         );
         assert_eq!(control_text(hwnd, ID_COMMIT), commit_text());
 
