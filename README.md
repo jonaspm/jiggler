@@ -19,6 +19,35 @@ Supported platform: **Windows 10/11 x64**, built with stable Rust and the MSVC t
 - **Single portable binary:** One instance per interactive session, optional per-user PowerShell installer; no service, autostart, console window, elevation requirement, network access (in the app), or telemetry. The release executable statically links the C runtime.
 - **Resilient tray icon:** Recovers automatically after Explorer restarts, and errors are logged best-effort to `%LOCALAPPDATA%\Jiggler\jiggler.log` (capped at 1 MiB with one backup).
 
+## Install
+
+Optional per-user installer (`install.ps1` in the repository root; Windows PowerShell 5.1 or PowerShell 7). It copies `jiggler.exe` to `%LOCALAPPDATA%\Programs\Jiggler` and creates one Start Menu shortcut — no desktop icon, autostart entry, service, registry change, or administrator rights. The app still starts **OFF** every launch.
+
+Paste this one line into PowerShell to download and run the installer — no clone needed (installs the latest release and prompts to launch at the end):
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command "Invoke-RestMethod https://raw.githubusercontent.com/jonaspm/jiggler/main/install.ps1 | Invoke-Expression"
+```
+
+From a cloned repository, the same installer can also be run locally, pinned to a specific release, or pointed at a locally built binary:
+
+```powershell
+# Latest GitHub release (SHA256-verified before installing; prompts to launch at the end)
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+# Pinned release, no launch prompt
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -NoLaunch
+
+# Locally built binary
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -SourcePath .\target\x86_64-pc-windows-msvc\release\jiggler.exe -NoLaunch
+```
+
+- **Force-stop warning:** installing (or uninstalling) force-stops a running Jiggler **from the install directory** before overwriting/removing the executable — the tray app has no graceful remote quit, so any in-progress Settings dialog is discarded. Re-running the installer is always safe (install, upgrade, and downgrade take the same path).
+- **Other copies are left alone:** only the install-directory instance is stopped. A portable copy running from another path is warned about and left running; quit it first, or the installed copy will exit silently when launched (one instance per session).
+- **Config is preserved:** install and plain uninstall never touch `%LOCALAPPDATA%\Jiggler\config.toml` or the log. Uninstall with `.\install.ps1 -Uninstall` (removes the executable directory and Start Menu shortcut); add `-Purge` (`-Uninstall -Purge`) to also delete the config directory.
+- **Preview and options:** `-WhatIf` resolves/downloads/verifies but changes nothing; `-NoLaunch` skips the launch prompt (use it in scripts); `-InstallDir` overrides the install directory (leaf folder must be `Jiggler`).
+- **Unsigned script/executable:** `install.ps1` and the release executable are unsigned, so SmartScreen may warn on first run. The `-ExecutionPolicy Bypass` in the commands above applies to that one invocation only (the script never changes machine policy); alternatively run `Unblock-File .\install.ps1` first and unblock the downloaded executable.
+
 ## Build
 
 Prerequisites:
@@ -41,27 +70,6 @@ target\x86_64-pc-windows-msvc\release\jiggler.exe
 ```
 
 The release profile statically links the C runtime, so the executable does not require a separate Visual C++ redistributable. It is a single portable binary; normal Windows system DLLs are still required.
-
-## Install
-
-Optional per-user installer (`install.ps1` in the repository root; Windows PowerShell 5.1 or PowerShell 7). It copies `jiggler.exe` to `%LOCALAPPDATA%\Programs\Jiggler` and creates one Start Menu shortcut — no desktop icon, autostart entry, service, registry change, or administrator rights. The app still starts **OFF** every launch.
-
-```powershell
-# Latest GitHub release (SHA256-verified before installing; prompts to launch at the end)
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-
-# Pinned release, no launch prompt
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.2.0 -NoLaunch
-
-# Locally built binary
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -SourcePath .\target\x86_64-pc-windows-msvc\release\jiggler.exe -NoLaunch
-```
-
-- **Force-stop warning:** installing (or uninstalling) force-stops a running Jiggler **from the install directory** before overwriting/removing the executable — the tray app has no graceful remote quit, so any in-progress Settings dialog is discarded. Re-running the installer is always safe (install, upgrade, and downgrade take the same path).
-- **Other copies are left alone:** only the install-directory instance is stopped. A portable copy running from another path is warned about and left running; quit it first, or the installed copy will exit silently when launched (one instance per session).
-- **Config is preserved:** install and plain uninstall never touch `%LOCALAPPDATA%\Jiggler\config.toml` or the log. Uninstall with `.\install.ps1 -Uninstall` (removes the executable directory and Start Menu shortcut); add `-Purge` (`-Uninstall -Purge`) to also delete the config directory.
-- **Preview and options:** `-WhatIf` resolves/downloads/verifies but changes nothing; `-NoLaunch` skips the launch prompt (use it in scripts); `-InstallDir` overrides the install directory (leaf folder must be `Jiggler`).
-- **Unsigned script/executable:** `install.ps1` and the release executable are unsigned, so SmartScreen may warn on first run. The `-ExecutionPolicy Bypass` in the commands above applies to that one invocation only (the script never changes machine policy); alternatively run `Unblock-File .\install.ps1` first and unblock the downloaded executable.
 
 ## Run and use
 
