@@ -217,10 +217,7 @@ pub fn run_cli(
             let envelope = CliEnvelope::success(
                 "version",
                 false,
-                Json::obj(vec![(
-                    "version".to_owned(),
-                    Json::from(env!("CARGO_PKG_VERSION")),
-                )]),
+                Json::obj(vec![("version".to_owned(), Json::from(crate::VERSION))]),
             );
             emit(&envelope, *output, stdout, stderr)
         }
@@ -459,7 +456,7 @@ fn run_diagnostics(
         // Keep the diagnostics payload in `data` even on failure so agents
         // retain the offline file diagnosis that motivated the command.
         let data = Json::obj(vec![
-            ("version".to_owned(), Json::from(env!("CARGO_PKG_VERSION"))),
+            ("version".to_owned(), Json::from(crate::VERSION)),
             ("tray".to_owned(), tray),
             ("file".to_owned(), file_field.clone()),
         ]);
@@ -496,7 +493,7 @@ fn run_diagnostics(
         }
     }
     let data = Json::obj(vec![
-        ("version".to_owned(), Json::from(env!("CARGO_PKG_VERSION"))),
+        ("version".to_owned(), Json::from(crate::VERSION)),
         ("tray".to_owned(), tray),
         ("file".to_owned(), file_field),
     ]);
@@ -938,7 +935,7 @@ mod tests {
             ("next_deadline_ms".to_owned(), Json::Null),
             ("uptime_ms".to_owned(), Json::from(8421)),
             ("pid".to_owned(), Json::from(9182)),
-            ("version".to_owned(), Json::from("0.2.0")),
+            ("version".to_owned(), Json::from(crate::VERSION)),
             ("config_path".to_owned(), Json::from("x")),
             ("log_path".to_owned(), Json::from("y")),
             ("config_warning".to_owned(), Json::Null),

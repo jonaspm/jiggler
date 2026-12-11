@@ -428,7 +428,7 @@ impl App {
             ("next_deadline_ms".to_owned(), Json::from(next_deadline_ms)),
             ("uptime_ms".to_owned(), Json::from(uptime_ms)),
             ("pid".to_owned(), Json::from(std::process::id())),
-            ("version".to_owned(), Json::from(env!("CARGO_PKG_VERSION"))),
+            ("version".to_owned(), Json::from(crate::VERSION)),
             (
                 "config_path".to_owned(),
                 Json::from(self.config_path.display().to_string()),
