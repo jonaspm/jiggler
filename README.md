@@ -122,7 +122,7 @@ A missing file uses defaults silently. Invalid or corrupt configuration is **not
 
 ## About
 
-**About...** opens a small native dialog showing the app name and version, a one-line description, the MIT license and copyright line, and a clickable link to the project page (`https://github.com/jonaspm/jiggler`). Unlike Settings, the About dialog is read-only and modeless: jiggling keeps running on schedule while it is open, and opening it again just brings the existing window to the front.
+**About...** opens a small native dialog showing the app name and version, the short git commit hash the binary was built from (small gray text under the version), a one-line description, the MIT license and copyright line, and a clickable link to the project page (`https://github.com/jonaspm/jiggler`). Unlike Settings, the About dialog is read-only and modeless: jiggling keeps running on schedule while it is open, and opening it again just brings the existing window to the front.
 
 ## Keyboard shortcut
 

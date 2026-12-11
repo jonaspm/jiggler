@@ -48,6 +48,7 @@ const ID_LICENSE: i32 = 204;
 const ID_COPYRIGHT: i32 = 205;
 const ID_PROJECT_LABEL: i32 = 206;
 const ID_LINK: i32 = 207;
+const ID_COMMIT: i32 = 208;
 const ABOUT_CLASS: &str = "JigglerAboutDialog";
 const ABOUT_TITLE: &str = "About Jiggler";
 const DIALOG_WIDTH: i32 = 420;
@@ -67,6 +68,13 @@ thread_local! {
 /// version, the same source as the CLI `--version` and status payloads.
 fn version_text() -> String {
     format!("Jiggler v{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Small gray line under the version: the short git commit the binary
+/// was built from (`JIGGLER_GIT_HASH`, set by `build.rs`; `unknown`
+/// for tarball builds without git).
+fn commit_text() -> String {
+    format!("commit {}", env!("JIGGLER_GIT_HASH"))
 }
 
 /// Logical geometry and content for one standard child control.
@@ -287,31 +295,36 @@ fn register_dialog_class(
 /// Create the version/description/license lines, the project link, and OK.
 fn build_controls(hwnd: HWND) -> Result<(), String> {
     let version = version_text();
+    let commit = commit_text();
     create_control(
         hwnd,
         ControlSpec::label(&version, 20, 18, 380, 24, ID_VERSION),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(BLURB_LINE_1, 20, 48, 380, 22, ID_BLURB_1),
+        ControlSpec::label(&commit, 20, 42, 380, 18, ID_COMMIT),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(BLURB_LINE_2, 20, 70, 380, 22, ID_BLURB_2),
+        ControlSpec::label(BLURB_LINE_1, 20, 62, 380, 22, ID_BLURB_1),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(LICENSE_LINE, 20, 104, 380, 22, ID_LICENSE),
+        ControlSpec::label(BLURB_LINE_2, 20, 84, 380, 22, ID_BLURB_2),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label(COPYRIGHT_LINE, 20, 126, 380, 22, ID_COPYRIGHT),
+        ControlSpec::label(LICENSE_LINE, 20, 118, 380, 22, ID_LICENSE),
     )?;
     create_control(
         hwnd,
-        ControlSpec::label("Project:", 20, 162, 65, 22, ID_PROJECT_LABEL),
+        ControlSpec::label(COPYRIGHT_LINE, 20, 140, 380, 22, ID_COPYRIGHT),
     )?;
-    create_control(hwnd, ControlSpec::link(REPO_URL, 85, 162, 315, 22))?;
+    create_control(
+        hwnd,
+        ControlSpec::label("Project:", 20, 176, 65, 22, ID_PROJECT_LABEL),
+    )?;
+    create_control(hwnd, ControlSpec::link(REPO_URL, 85, 176, 315, 22))?;
     create_control(hwnd, ControlSpec::button("OK", 310, 215, IDOK))?;
 
     // Every control gets the dialog font explicitly; without it a
@@ -320,6 +333,7 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     for id in [
         ID_VERSION,
+        ID_COMMIT,
         ID_BLURB_1,
         ID_BLURB_2,
         ID_LICENSE,
@@ -472,9 +486,16 @@ unsafe extern "system" fn dialog_proc(
             }
         }
         WM_CTLCOLORSTATIC => {
-            if lparam as HWND == unsafe { GetDlgItem(hwnd, ID_LINK) } {
+            let link = unsafe { GetDlgItem(hwnd, ID_LINK) };
+            let commit = unsafe { GetDlgItem(hwnd, ID_COMMIT) };
+            if lparam as HWND == link {
                 // COLORREF blue (0x00BBGGRR with BB=C0).
                 SetTextColor(wparam as HDC, 0x00C0_0000);
+                return GetSysColorBrush(COLOR_BTNFACE) as isize;
+            }
+            if lparam as HWND == commit {
+                // COLORREF gray (R=G=B=80) for the small commit line.
+                SetTextColor(wparam as HDC, 0x0080_8080);
                 return GetSysColorBrush(COLOR_BTNFACE) as isize;
             }
             DefWindowProcW(hwnd, message, wparam, lparam)
@@ -557,6 +578,20 @@ mod tests {
         assert!(BLURB_LINE_1.contains("injects alternating"));
         assert!(BLURB_LINE_2.contains("relative mouse movement"));
         assert!(BLURB_LINE_2.contains("user-idle"));
+        // Commit line is build.rs output verbatim after the prefix:
+        // a 7-char hash, optionally `+dirty`, or `unknown` (tarball).
+        let commit = commit_text();
+        assert_eq!(commit, format!("commit {}", env!("JIGGLER_GIT_HASH")));
+        let hash = commit.strip_prefix("commit ").unwrap();
+        assert!(
+            hash == "unknown"
+                || (hash.len() >= 7
+                    && hash
+                        .trim_end_matches("+dirty")
+                        .chars()
+                        .all(|ch| ch.is_ascii_hexdigit())),
+            "unexpected git hash value: {hash}"
+        );
     }
 
     /// Link and OK fit the client area, and OK closes + untracks the dialog.
@@ -589,13 +624,14 @@ mod tests {
             control_text(hwnd, ID_VERSION),
             format!("Jiggler v{}", env!("CARGO_PKG_VERSION"))
         );
+        assert_eq!(control_text(hwnd, ID_COMMIT), commit_text());
 
         let mut client = RECT::default();
         let mut origin = POINT::default();
         assert_ne!(unsafe { GetClientRect(hwnd, &mut client) }, 0);
         assert_ne!(unsafe { ClientToScreen(hwnd, &mut origin) }, 0);
         let mut bounds = Vec::new();
-        for id in [IDOK, ID_LINK] {
+        for id in [IDOK, ID_LINK, ID_COMMIT] {
             let control = unsafe { GetDlgItem(hwnd, id) };
             assert!(!control.is_null(), "control {id} missing");
             let mut rect = RECT::default();
