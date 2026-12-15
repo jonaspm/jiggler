@@ -340,39 +340,7 @@ fn state_tooltip(enabled: bool) -> &'static str {
 /// Green with a white dot means ON; gray with a white bar means OFF. A soft
 /// circular edge keeps the small icon legible without an embedded asset.
 fn icon_pixels(enabled: bool) -> Vec<u8> {
-    const SIZE: u32 = 32;
-    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    let background = if enabled {
-        [38, 170, 92]
-    } else {
-        [96, 100, 108]
-    };
-    let border = if enabled { [20, 110, 58] } else { [58, 62, 68] };
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let fx = x as f32 + 0.5 - 16.0;
-            let fy = y as f32 + 0.5 - 16.0;
-            let distance = (fx * fx + fy * fy).sqrt() / 14.5;
-            if distance > 1.0 {
-                pixels.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-
-            let alpha = ((1.0 - distance) * 40.0).clamp(0.0, 1.0);
-            let on_glyph = enabled && fx * fx + fy * fy <= 14.0;
-            let off_glyph = !enabled && fx.abs() <= 1.8 && fy.abs() <= 5.2;
-            let color = if on_glyph || off_glyph {
-                [255, 255, 255]
-            } else if distance > 0.80 {
-                border
-            } else {
-                background
-            };
-            pixels.extend_from_slice(&[color[0], color[1], color[2], (alpha * 255.0) as u8]);
-        }
-    }
-    pixels
+    crate::icon_art::icon_pixels(32, enabled)
 }
 
 /// Convert generated RGBA bytes into a native `HICON` via a 32bpp

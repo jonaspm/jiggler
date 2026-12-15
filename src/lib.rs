@@ -16,6 +16,7 @@ pub mod config;
 pub(crate) mod diagnostics;
 pub mod hotkey;
 pub(crate) mod hotkey_thread;
+pub(crate) mod icon_art;
 pub(crate) mod input;
 pub mod ipc;
 pub mod json;
