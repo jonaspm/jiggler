@@ -299,10 +299,7 @@ fn version_is_offline() {
     assert!(stderr.is_empty());
     let value = envelope(&stdout);
     assert_eq!(value["command"], Json::from("version"));
-    assert_eq!(
-        value["data"]["version"],
-        Json::from(env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(value["data"]["version"], Json::from(jiggler::VERSION));
     assert!(transport.recorded().is_empty());
 }
 
