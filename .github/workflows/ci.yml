@@ -44,5 +44,13 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Run installer PATH tests
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/install-path.tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File ./tests/install-path.tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build release executable
         run: cargo build --release --locked --target x86_64-pc-windows-msvc

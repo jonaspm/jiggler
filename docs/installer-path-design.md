@@ -210,6 +210,8 @@ first failure; ASCII-only; no Pester):
 | WhatIf | `-WhatIf` add/remove leaves scratch key, `$env:Path` unchanged and returns WouldAdd/WouldRemove |
 | Subkey validation | rejects `..`, `HKCU:\Environment`, leading/trailing `\`, empty |
 | Main param | `-PathRegistrySubKey` validation accepts scratch key, rejects malformed |
+| `-Confirm` refusal | non-interactive child: install copy gate and uninstall install-dir gate exit non-zero, create/remove nothing, scratch key untouched |
+| Broadcast declaration | `SendMessageTimeoutW` entry point resolves (null window, returns 0) without sending a real broadcast |
 
 Run (from repo root):
 
@@ -217,6 +219,11 @@ Run (from repo root):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\install-path.tests.ps1
 pwsh -NoProfile -File .\tests\install-path.tests.ps1
 ```
+
+CI runs both commands in the `Run installer PATH tests` step of
+`.github/workflows/ci.yml`; a non-zero exit fails the job. The full main install
+success path is not automated: it always writes the real per-user Start Menu
+`Jiggler.lnk`, so it stays in the manual steps below.
 
 Manual/end-to-end check with scratch key (uses temp `-InstallDir` pattern from the
 "Verification steps" section in `docs/installer-design.md`; snapshot real HKCU `Path` raw value before and

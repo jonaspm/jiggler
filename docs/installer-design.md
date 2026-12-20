@@ -36,7 +36,8 @@
 | `docs/installer-design.md` | Create | This design doc |
 | `docs/installer-path-design.md` | Create | Per-user PATH design (registry contract, edge cases, test seam, manual check) |
 | `tests/install-path.tests.ps1` | Create | Standalone PowerShell assertion script for PATH helpers (no Pester; dot-sources `install.ps1`, scratch HKCU key) |
-| `Cargo.toml`, `src/**`, `.github/**` | None | Script/docs/test-only change; no CI workflow change in this PR (see Risks) |
+| `Cargo.toml`, `src/**` | None | Script/docs/test-only change; CI gains one PowerShell step that runs the installer PATH tests (see Risks) |
+| `.github/workflows/ci.yml` | Modify | One step after `cargo test`: run `tests/install-path.tests.ps1` under Windows PowerShell 5.1 and `pwsh` 7, failing the job on a non-zero exit |
 | `CHANGELOG.md` | Do NOT create | None exists; releases use GitHub generated notes (`release.yml:82`) |
 
 ## Parameters
@@ -172,7 +173,9 @@ Functions (single file, keep names): `Get-FullPath`, `Assert-InstallDirSafe`,
    throws and aborts before PATH/purge; `-WhatIf` returns normally) →
    `-InstallDir` whole dir
    (`Remove-Item -LiteralPath -Recurse -Force`; only our exe is put there —
-   documented) → user PATH entry via `Remove-InstallDirFromUserPath
+   documented; a non-`-WhatIf` decline throws and aborts before PATH/purge so
+   the run cannot report success with the directory still present) → user PATH
+   entry via `Remove-InstallDirFromUserPath
    -InstallDir $installDirFull -RegistrySubKey $PathRegistrySubKey
    -WhatIf:$WhatIfPreference` (returns `Removed`/`NotPresent`/`WouldRemove`;
    removes every matching entry, preserving other entries and value kind, and
@@ -180,7 +183,9 @@ Functions (single file, keep names): `Get-FullPath`, `Assert-InstallDirSafe`,
    `Uninstall incomplete - re-run to repair: failed to remove '<dir>' from
    user PATH: <msg>`, exit 1, before `-Purge` so config stays for retry) → if
    `-Purge`, `%LOCALAPPDATA%\Jiggler` (extra guard: leaf
-   `Jiggler`, parent exactly `$env:LOCALAPPDATA`).
+   `Jiggler`, parent exactly `$env:LOCALAPPDATA`; a non-`-WhatIf` decline keeps
+   the config dir and prints a `Purge: ... was declined` line after the
+   success summary — the uninstall itself already succeeded, so exit stays 0).
 4. Missing dir/shortcut/PATH entry = success ("not installed"/NotPresent, exit
    0) — uninstall is idempotent, and PATH removal still runs when the install
    directory is already gone. `-Purge` last so earlier failure preserves
@@ -263,7 +268,7 @@ it was absent before.
    `[System.Management.Automation.Language.Parser]::ParseFile(...)`; fail on any
    parse error.
 2. PATH helper tests (dot-source seam, scratch HKCU key, no Pester; never
-   real `Environment` PATH):
+   real `Environment` PATH; also run by the `Run installer PATH tests` CI step):
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\install-path.tests.ps1`
    `pwsh -NoProfile -File .\tests\install-path.tests.ps1`
    Both must exit 0; the script's final assertion checks that the real
@@ -335,8 +340,10 @@ it was absent before.
   (8.3/junction) are not resolved and may add a harmless duplicate entry.
 - Custom `-InstallDir` containing `;`, `"`, `%`, or CR/LF is rejected early
   with a clear error before network/stop; default/ordinary paths unaffected.
-- CI: no PSScriptAnalyzer workflow in this PR (keep CI minimal per
-  `.github/workflows/ci.yml:38-48`); standalone `tests/install-path.tests.ps1`
-  is not wired into CI in this change. Optional follow-up issue if desired.
+- CI: no PSScriptAnalyzer workflow (keep CI minimal per
+  `.github/workflows/ci.yml:38-48`). `tests/install-path.tests.ps1` runs in CI
+  as one step after `cargo test` (both shells, non-zero exit fails the job);
+  PSScriptAnalyzer stays a local-only check. Optional follow-up issue if the
+  analyzer should gate CI too.
 - Open questions: none blocking. All main decisions are locked above and in
   `docs/installer-path-design.md`.

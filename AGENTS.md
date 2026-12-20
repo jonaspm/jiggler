@@ -26,6 +26,7 @@
   ```
 
 - Focused tests: `cargo test --test config`, `cargo test --test scheduler`, `cargo test --lib settings::tests`, `cargo test --lib hotkey::tests`, or `cargo test --lib hotkey_thread::tests`.
+- Installer tests: `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\install-path.tests.ps1` and `pwsh -NoProfile -File .\tests\install-path.tests.ps1` (both must exit 0; CI runs the same step).
 - Release output: `target\x86_64-pc-windows-msvc\release\jiggler.exe`.
 
 ## Runtime invariants

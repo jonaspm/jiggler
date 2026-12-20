@@ -4,6 +4,11 @@
 # HKCU key under Software\JigglerInstallerTests\<guid>. The real
 # HKCU\Environment\Path value is read once before and asserted unchanged at the
 # end; no test writes or deletes anything under HKCU\Environment.
+# The full main install success path is intentionally NOT run here: it always
+# writes the real per-user Start Menu 'Jiggler.lnk' (not overridable), so it
+# would clobber a real install. Main is covered through -WhatIf runs, -Confirm
+# refusal runs (non-interactive child), and the manual verification steps in
+# docs/installer-design.md.
 
 $script:Passed = 0
 $script:Failed = 0
@@ -641,6 +646,55 @@ try {
     $unsafeSemiMain = Invoke-MainScript -Arguments $unsafeSemiArgs
     Assert-True ($unsafeSemiMain.ExitCode -ne 0) 'Main rejects semicolon InstallDir before path resolution'
     Assert-True ($unsafeSemiMain.Output -match 'cannot be added safely to the user PATH') 'Semicolon InstallDir reports PATH-safety error'
+
+    # --- Main -Confirm refusal aborts before mutation -----------------------
+    # A non-interactive child host cannot prompt, so every gated phase refuses.
+    # The install copy gate runs before shortcut/PATH: nothing may be created.
+    Reset-ScratchState
+    $confirmSourceParent = New-TempTestDir
+    $confirmSource = Join-Path $confirmSourceParent 'jiggler.exe'
+    # Minimal MZ stub: main validates extension, non-empty length, and the MZ
+    # header only (the --version probe fails and falls back to "(local build)").
+    [IO.File]::WriteAllBytes($confirmSource, [byte[]](0x4D, 0x5A, 0x00, 0x00))
+    $confirmInstallParent = New-TempTestDir
+    $confirmInstallDir = Join-Path $confirmInstallParent 'Jiggler'
+    $confirmArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:InstallScriptPath, '-Confirm', '-NoLaunch', '-SourcePath', $confirmSource, '-InstallDir', $confirmInstallDir, '-PathRegistrySubKey', $script:ScratchKey)
+    $confirmRun = Invoke-MainScript -Arguments $confirmArgs
+    Assert-True ($confirmRun.ExitCode -ne 0) 'Main install -Confirm refusal exits non-zero'
+    Assert-True (-not (Test-Path -LiteralPath $confirmInstallDir)) 'Main install -Confirm refusal creates no install directory'
+    $rawAfterConfirm = Get-ScratchValue -ValueName 'Path'
+    Assert-True (-not $rawAfterConfirm.KeyExists) 'Main install -Confirm refusal leaves scratch PATH key absent'
+
+    # Uninstall: the first gate that refuses aborts the run before PATH removal
+    # and -Purge. The real Start Menu shortcut may or may not exist here, so the
+    # refusing gate can be the shortcut or the install directory; either way
+    # nothing may be removed.
+    Reset-ScratchState
+    $uninstallParent = New-TempTestDir
+    $uninstallDir = Join-Path $uninstallParent 'Jiggler'
+    [void][IO.Directory]::CreateDirectory($uninstallDir)
+    $uninstallSentinel = Join-Path $uninstallDir 'sentinel.txt'
+    [IO.File]::WriteAllText($uninstallSentinel, 'keep')
+    $uninstallArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:InstallScriptPath, '-Uninstall', '-Confirm', '-InstallDir', $uninstallDir, '-PathRegistrySubKey', $script:ScratchKey)
+    $uninstallRun = Invoke-MainScript -Arguments $uninstallArgs
+    Assert-True ($uninstallRun.ExitCode -ne 0) 'Main uninstall -Confirm refusal exits non-zero'
+    Assert-True (Test-Path -LiteralPath $uninstallSentinel) 'Main uninstall -Confirm refusal removes nothing from the install directory'
+    $rawAfterUninstallConfirm = Get-ScratchValue -ValueName 'Path'
+    Assert-True (-not $rawAfterUninstallConfirm.KeyExists) 'Main uninstall -Confirm refusal leaves scratch PATH key absent'
+
+    # --- Native broadcast declaration resolves ----------------------------
+    # The real broadcast is stubbed above, so exercise the P/Invoke declaration
+    # directly with a null window (no window targeted, returns 0) to prove the
+    # entry point name resolves instead of failing at first real use.
+    $envType = ([System.Management.Automation.PSTypeName]'JigglerInstaller.NativeEnvironment').Type
+    if ($null -ne $envType) {
+        $broadcastResult = [IntPtr]::Zero
+        $broadcastReturn = [JigglerInstaller.NativeEnvironment]::SendMessageTimeoutW([IntPtr]::Zero, [uint32]0x001A, [IntPtr]::Zero, 'Environment', [uint32]0x0002, [uint32]0, [ref]$broadcastResult)
+        Assert-Equal 0 ([int64]$broadcastReturn) 'SendMessageTimeoutW resolves without an entry-point error (null window is a no-op)'
+    }
+    else {
+        Write-Host 'SKIP: NativeEnvironment P/Invoke type unavailable (Add-Type blocked on this host).'
+    }
 
     # --- Real HKCU Environment Path unchanged ------------------------------
     Reset-ScratchState

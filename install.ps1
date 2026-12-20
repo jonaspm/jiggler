@@ -1048,12 +1048,18 @@ if ($MyInvocation.InvocationName -ne '.') {
                 if ($PSCmdlet.ShouldProcess($installDirFull, 'Remove install directory')) {
                     Remove-Item -LiteralPath $installDirFull -Recurse -Force -ErrorAction Stop
                 }
+                elseif (-not $WhatIfPreference) {
+                    # Declined at -Confirm: abort before PATH removal/-Purge so the
+                    # run cannot report success with the directory still present.
+                    throw "Removing the install directory '$installDirFull' was declined; aborting before the user PATH removal and -Purge. Re-run and confirm the removal, or delete the directory manually."
+                }
             }
             else { Write-Host "Jiggler is not installed at '$installDirFull' (nothing to remove)." }
             # Remove the install-dir user PATH entry after file removal and before
             # -Purge: a PATH failure aborts here (exit 1) so config is preserved
             # for a retry; uninstall stays idempotent when the dir is already gone.
             $pathStatus = $null
+            $purgeDeclined = $false
             try {
                 $pathStatus = Remove-InstallDirFromUserPath -InstallDir $installDirFull -RegistrySubKey $PathRegistrySubKey -WhatIf:$WhatIfPreference
             }
@@ -1075,6 +1081,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                     if ($PSCmdlet.ShouldProcess($purgeFull, 'Remove Jiggler config directory (-Purge)')) {
                         Remove-Item -LiteralPath $purgeFull -Recurse -Force -ErrorAction Stop
                     }
+                    elseif (-not $WhatIfPreference) { $purgeDeclined = $true }
                 }
                 else { Write-Host "Config directory '$purgeFull' does not exist (nothing to purge)." }
             }
@@ -1083,6 +1090,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 Write-Host 'Jiggler uninstalled.'
                 if ($pathStatus -eq 'Removed') { Write-Host "User PATH: removed '$installDirFull' from the user PATH. Open a new terminal to see the change." }
                 elseif ($pathStatus -eq 'NotPresent') { Write-Host "User PATH: '$installDirFull' was not on the user PATH (nothing to remove)." }
+                if ($purgeDeclined) { Write-Host "Purge: removing '$purgeFull' was declined; the config directory was kept." }
             }
         }
         else {
