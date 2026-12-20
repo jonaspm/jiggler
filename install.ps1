@@ -2,15 +2,17 @@
 .SYNOPSIS
     Per-user installer/uninstaller for Jiggler (Windows 10/11 x64).
 .DESCRIPTION
-    Installs jiggler.exe to %LOCALAPPDATA%\Programs\Jiggler plus one per-user
-    Start Menu shortcut. No admin/desktop icon/autostart/service/registry.
+    Installs jiggler.exe to %LOCALAPPDATA%\Programs\Jiggler, creates one
+    per-user Start Menu shortcut, and adds the install directory to the
+    per-user PATH (HKCU\Environment) so 'jiggler' resolves in new terminals.
+    No admin, machine PATH, desktop icon, autostart, or service.
     Binary: -SourcePath (local build) or GitHub Release (-Version, else
     latest via API), SHA256-verified before anything is stopped/copied.
     Only an install-dir instance is force-stopped; other copies are warned
     about and kept (session mutex blocks the installed copy until quit).
 .NOTES
-    Invoke with powershell -File .\install.ps1. Do not dot-source: the script
-    ends with exit, which would close the hosting session if dot-sourced.
+    Invoke with powershell -File .\install.ps1. Dot-sourcing is supported only
+    as a test seam (helper functions load without running the installer main).
 .PARAMETER SourcePath
     Local-build mode: path to a locally built jiggler.exe. Mutually exclusive
     with -Version/-Uninstall (parameter sets).
@@ -20,12 +22,18 @@
 .PARAMETER NoLaunch
     Skip the post-install launch prompt (required for automated runs).
 .PARAMETER Uninstall
-    Remove exe + shortcut; preserve %LOCALAPPDATA%\Jiggler.
+    Remove exe + shortcut + install-dir user PATH entry; preserve
+    %LOCALAPPDATA%\Jiggler.
 .PARAMETER Purge
     With -Uninstall only: also remove %LOCALAPPDATA%\Jiggler.
 .PARAMETER InstallDir
     Default %LOCALAPPDATA%\Programs\Jiggler. Leaf must be "Jiggler"; must not
-    be a drive root, the config dir, or %LOCALAPPDATA%\Programs.
+    be a drive root, the config dir, or %LOCALAPPDATA%\Programs. Unsafe PATH
+    characters (';', double quote, '%', CR, LF) are rejected.
+.PARAMETER PathRegistrySubKey
+    Internal/testing only: relative HKCU subkey that holds the user PATH
+    value (default Environment). Rejects HKCU: roots, leading/trailing '\',
+    and '.'/'..' segments.
 .PARAMETER GitHubRepo
     owner/repo to download from. Default jonaspm/jiggler.
 .EXAMPLE
@@ -48,13 +56,18 @@ param (
     [ValidatePattern('^v?\d+\.\d+\.\d+$')] [string]$Version = '',
     # Install modes only: suppress the launch prompt.
     [Parameter(ParameterSetName = 'Local')] [Parameter(ParameterSetName = 'Download')] [switch]$NoLaunch,
-    # Uninstall mode only: remove exe + shortcut, keep config dir.
+    # Uninstall mode only: remove exe + shortcut + install-dir PATH entry, keep config dir.
     [Parameter(ParameterSetName = 'Uninstall')] [switch]$Uninstall,
     # Uninstall mode only: also remove %LOCALAPPDATA%\Jiggler. Without
     # -Uninstall this fails parameter binding on purpose (sets).
     [Parameter(ParameterSetName = 'Uninstall')] [switch]$Purge,
     # All sets (no ParameterSetName = member of every set).
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\Jiggler'),
+    # All sets, internal/testing only: relative HKCU subkey holding the user
+    # PATH value. Validated here for the pattern; Assert-PathRegistrySubKey
+    # also rejects '.'/'..' segments before any registry access.
+    [ValidatePattern('^[A-Za-z0-9._-]+(\\[A-Za-z0-9._-]+)*$')]
+    [string]$PathRegistrySubKey = 'Environment',
     # Download mode; accepted-but-unused in Local mode for a uniform shape.
     [Parameter(ParameterSetName = 'Local')] [Parameter(ParameterSetName = 'Download')]
     [ValidatePattern('^[\w.-]+/[\w.-]+$')] [string]$GitHubRepo = 'jonaspm/jiggler'
@@ -96,6 +109,24 @@ public static extern bool CloseHandle(IntPtr handle);
     catch { $script:NativePathReady = $false }
 }
 else { $script:NativePathReady = $true }
+
+# Native environment broadcast for PATH changes: tell Explorer/top-level
+# windows to reload environment variables after HKCU\...\Path changes.
+# Compiled once per process like NativePath; best-effort only, so if Add-Type
+# is unavailable Send-EnvironmentChangeBroadcast warns and never fails install.
+$script:NativeEnvironmentReady = $false
+if ($null -eq ([System.Management.Automation.PSTypeName]'JigglerInstaller.NativeEnvironment').Type) {
+    try {
+        Add-Type -Namespace JigglerInstaller -Name NativeEnvironment -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+'@
+        $script:NativeEnvironmentReady = $true
+    }
+    catch { $script:NativeEnvironmentReady = $false }
+}
+else { $script:NativeEnvironmentReady = $true }
+
 # Set once Get-CanonicalPath has warned about the fallback (see below), so a
 # restricted host (WDAC etc.) gets one diagnostic, not one per guard call.
 $script:CanonicalWarned = $false
@@ -374,7 +405,12 @@ function New-JigglerShortcut {
         [Parameter(Mandatory = $true)][string]$InstallDir,
         [Parameter(Mandatory = $true)][string]$ShortcutPath
     )
-    if (-not $PSCmdlet.ShouldProcess($ShortcutPath, 'Create Start Menu shortcut')) { return }
+    if (-not $PSCmdlet.ShouldProcess($ShortcutPath, 'Create Start Menu shortcut')) {
+        # Under -WhatIf the phase simply does not run; a non-WhatIf decline at
+        # -Confirm must abort so main cannot continue to PATH add/false success.
+        if ($WhatIfPreference) { return }
+        throw "Creating the Start Menu shortcut '$ShortcutPath' was declined."
+    }
     $shell = $null; $shortcut = $null
     try {
         $shell = New-Object -ComObject WScript.Shell
@@ -407,9 +443,358 @@ function Remove-JigglerShortcut {
         [Parameter(Mandatory = $true)][string]$ShortcutPath
     )
     if (-not (Test-Path -LiteralPath $ShortcutPath)) { return }
-    if ($PSCmdlet.ShouldProcess($ShortcutPath, 'Remove Start Menu shortcut')) {
-        Remove-Item -LiteralPath $ShortcutPath -Force -ErrorAction Stop
+    if (-not $PSCmdlet.ShouldProcess($ShortcutPath, 'Remove Start Menu shortcut')) {
+        # Under -WhatIf the phase simply does not run; a non-WhatIf decline at
+        # -Confirm must abort uninstall before PATH removal/-Purge and false success.
+        if ($WhatIfPreference) { return }
+        throw "Removing the Start Menu shortcut '$ShortcutPath' was declined."
     }
+    Remove-Item -LiteralPath $ShortcutPath -Force -ErrorAction Stop
+}
+
+# --- User PATH helpers ------------------------------------------------------
+# Per-user PATH handling (HKCU\Environment\Path). Kept in this single script
+# so the one-line install stays standalone. Registry access uses the .NET
+# RegistryKey API so REG_EXPAND_SZ values are read raw (never expanded) and
+# written back with the original value kind. Pure string helpers and the
+# registry/process/broadcast helpers are separated so tests can exercise the
+# string rules without touching the registry.
+
+# Assert-PathEntrySafe: pure raw-character validation for a PATH entry.
+# Rejects the five characters that cannot be represented safely in a user PATH
+# value: ';' (entry separator), '"' (quote handling), '%' (environment
+# expansion), and CR/LF (registry string corruption). Called on the raw
+# -InstallDir before Assert-InstallDirSafe/Get-FullPath so a path containing
+# these characters gets this clear error before any generic path error, and
+# again on the normalized path after Assert-InstallDirSafe.
+function Assert-PathEntrySafe {
+    param (
+        [AllowNull()][AllowEmptyString()][string]$Entry = ''
+    )
+    if ([string]::IsNullOrEmpty($Entry)) { return }
+    $unsafeChars = [char[]]@([char]59, [char]34, [char]37, [char]13, [char]10) # ; " % CR LF
+    if ($Entry.IndexOfAny($unsafeChars) -ge 0) {
+        throw "InstallDir '$Entry' contains characters that cannot be added safely to the user PATH (';', double quote, '%', CR, LF). Choose a different -InstallDir."
+    }
+}
+
+# Assert-PathRegistrySubKey: validates a relative subkey under HKCU. Only
+# letters/digits/dot/underscore/hyphen segments separated by single
+# backslashes are allowed; ':' (HKCU:\...), leading/trailing '\', empty
+# segments, and '.'/'..' segments are rejected so helpers can never address a
+# hive/root or walk outside the intended HKCU subtree. Returns the subkey.
+function Assert-PathRegistrySubKey {
+    param (
+        [AllowNull()][AllowEmptyString()][string]$RegistrySubKey = 'Environment'
+    )
+    if ([string]::IsNullOrEmpty($RegistrySubKey)) {
+        throw "RegistrySubKey must be a non-empty relative HKCU subkey, for example 'Environment'."
+    }
+    if ($RegistrySubKey -notmatch '^[A-Za-z0-9._-]+(\\[A-Za-z0-9._-]+)*$') {
+        throw "Invalid RegistrySubKey '$RegistrySubKey': use a relative HKCU subkey with segments matching [A-Za-z0-9._-] separated by '\' (no hive prefix, ':', leading/trailing '\', or empty segments)."
+    }
+    foreach ($segment in $RegistrySubKey.Split([char[]]'\')) {
+        if (($segment -eq '.') -or ($segment -eq '..')) {
+            throw "Invalid RegistrySubKey '$RegistrySubKey': '.' and '..' segments are not allowed."
+        }
+    }
+    return $RegistrySubKey
+}
+
+# ConvertTo-PathEntryKey: normalizes one PATH entry for comparison only.
+# Expands %VAR% (comparison only, never stored), trims whitespace, strips one
+# pair of surrounding double quotes, and trims trailing '\'/'/' unless the
+# entry is a drive root; both drive-root slash spellings ('C:\' and 'C:/')
+# normalize to the canonical comparison key 'C:\' while stored text is never
+# rewritten. Returns '' for empty/blank entries so callers can treat them as
+# never matching. 8.3/junction/symlink aliases are intentionally not resolved.
+function ConvertTo-PathEntryKey {
+    param (
+        [AllowNull()][AllowEmptyString()][string]$Entry = ''
+    )
+    if ($null -eq $Entry) { return '' }
+    $expanded = [Environment]::ExpandEnvironmentVariables($Entry)
+    if ($null -eq $expanded) { $expanded = '' }
+    $key = $expanded.Trim()
+    if (($key.Length -ge 2) -and $key.StartsWith('"') -and $key.EndsWith('"')) {
+        $key = $key.Substring(1, $key.Length - 2)
+    }
+    if ($key.Length -eq 0) { return '' }
+    # Drive roots keep a trailing slash; normalize both slash spellings to
+    # the same comparison key (raw stored text is untouched by comparison).
+    if ($key -match '^[A-Za-z]:[\\/]$') { return ($key.Substring(0, 2) + '\') }
+    try { $root = [IO.Path]::GetPathRoot($key) } catch { $root = '' }
+    if (($root.Length -gt 0) -and [string]::Equals($key, $root, [StringComparison]::OrdinalIgnoreCase)) {
+        return $key
+    }
+    $trimmed = $key.TrimEnd([char]92, [char]47)
+    if ($trimmed.Length -eq 0) { return $key }
+    return $trimmed
+}
+
+# Add-PathValueEntry: pure raw PATH value + entry -> new raw value. Appends a
+# single entry at the end unless a matching entry is already present (match
+# via ConvertTo-PathEntryKey, so case/trailing-slash/quotes/%VAR% variants
+# count as present); returns the raw string unchanged on a match. Empty or
+# whitespace-only raw values are treated as empty and become just the entry.
+# Existing entries, empty entries, duplicates, and leading/trailing ';' are
+# preserved byte-for-byte.
+function Add-PathValueEntry {
+    param (
+        [AllowNull()][AllowEmptyString()][string]$RawValue = '',
+        [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$Entry
+    )
+    if ([string]::IsNullOrWhiteSpace($RawValue)) { return $Entry }
+    $entryKey = ConvertTo-PathEntryKey -Entry $Entry
+    if ($entryKey.Length -gt 0) {
+        foreach ($part in $RawValue.Split([char[]]';')) {
+            $key = ConvertTo-PathEntryKey -Entry $part
+            if (($key.Length -gt 0) -and [string]::Equals($key, $entryKey, [StringComparison]::OrdinalIgnoreCase)) {
+                return $RawValue
+            }
+        }
+    }
+    return ($RawValue + ';' + $Entry)
+}
+
+# Remove-PathValueEntry: pure raw PATH value + entry -> { Value; Removed }.
+# Drops every entry whose comparison key matches (all duplicates), preserving
+# all other entries, their order, and empty entries byte-for-byte. Returns
+# the original raw string and Removed=$false when nothing matches. An empty
+# entry never matches; removing the only entry yields Value ''.
+function Remove-PathValueEntry {
+    param (
+        [AllowNull()][AllowEmptyString()][string]$RawValue = '',
+        [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$Entry
+    )
+    $raw = $RawValue
+    if ($null -eq $raw) { $raw = '' }
+    $targetKey = ConvertTo-PathEntryKey -Entry $Entry
+    if ($targetKey.Length -eq 0) {
+        return [PSCustomObject]@{ Value = $raw; Removed = $false }
+    }
+    $remaining = New-Object 'System.Collections.Generic.List[string]'
+    $removed = $false
+    foreach ($part in $raw.Split([char[]]';')) {
+        $key = ConvertTo-PathEntryKey -Entry $part
+        if (($key.Length -gt 0) -and [string]::Equals($key, $targetKey, [StringComparison]::OrdinalIgnoreCase)) {
+            $removed = $true
+        }
+        else {
+            [void]$remaining.Add($part)
+        }
+    }
+    if (-not $removed) {
+        return [PSCustomObject]@{ Value = $raw; Removed = $false }
+    }
+    return [PSCustomObject]@{ Value = [string]::Join(';', $remaining.ToArray()); Removed = $true }
+}
+
+# Read-UserPathValue: reads HKCU\<RegistrySubKey>\Path without expanding
+# %VAR% text. Returns { Exists; Kind; Value } (Exists=$false when the key or
+# value is missing). Throws on unsupported value kinds (anything other than
+# REG_SZ/REG_EXPAND_SZ) and leaves the value untouched.
+function Read-UserPathValue {
+    param (
+        [string]$RegistrySubKey = 'Environment'
+    )
+    $subkey = Assert-PathRegistrySubKey -RegistrySubKey $RegistrySubKey
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subkey, $false)
+        if ($null -eq $key) {
+            return [PSCustomObject]@{ Exists = $false; Kind = $null; Value = $null }
+        }
+        $raw = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $raw) {
+            return [PSCustomObject]@{ Exists = $false; Kind = $null; Value = $null }
+        }
+        $kind = $key.GetValueKind('Path')
+        if (($kind -ne [Microsoft.Win32.RegistryValueKind]::String) -and ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+            throw "Registry value HKCU\$subkey\Path has unsupported kind '$kind'; expected REG_SZ or REG_EXPAND_SZ. The value was left untouched."
+        }
+        return [PSCustomObject]@{ Exists = $true; Kind = $kind; Value = [string]$raw }
+    }
+    finally {
+        if ($null -ne $key) { $key.Close() }
+    }
+}
+
+# Write-UserPathValue: writes HKCU\<RegistrySubKey>\Path with an explicit
+# kind (single SetValue call). Creates the key when missing; preserves any
+# existing value-name casing for 'Path' (registry lookup is case-insensitive).
+# Only REG_SZ/REG_EXPAND_SZ are allowed so callers cannot lose the kind by
+# accident via Set-ItemProperty/Environment.SetEnvironmentVariable.
+function Write-UserPathValue {
+    param (
+        [string]$RegistrySubKey = 'Environment',
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value,
+        [Parameter(Mandatory = $true)][Microsoft.Win32.RegistryValueKind]$Kind
+    )
+    $subkey = Assert-PathRegistrySubKey -RegistrySubKey $RegistrySubKey
+    if (($Kind -ne [Microsoft.Win32.RegistryValueKind]::String) -and ($Kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+        throw "Write-UserPathValue only supports REG_SZ or REG_EXPAND_SZ for HKCU\$subkey\Path (got '$Kind')."
+    }
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subkey, $true)
+        if ($null -eq $key) {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subkey)
+        }
+        if ($null -eq $key) { throw "Could not open or create HKCU\$subkey." }
+        $valueName = 'Path'
+        foreach ($existingName in $key.GetValueNames()) {
+            if ([string]::Equals($existingName, 'Path', [StringComparison]::OrdinalIgnoreCase)) {
+                $valueName = $existingName
+                break
+            }
+        }
+        $key.SetValue($valueName, $Value, $Kind)
+    }
+    finally {
+        if ($null -ne $key) { $key.Close() }
+    }
+}
+
+# Remove-UserPathValue: deletes the Path value under HKCU\<RegistrySubKey>
+# (case-insensitive name lookup), preserving other values and the key itself.
+# Missing key/value is a no-op so uninstall stays idempotent.
+function Remove-UserPathValue {
+    param (
+        [string]$RegistrySubKey = 'Environment'
+    )
+    $subkey = Assert-PathRegistrySubKey -RegistrySubKey $RegistrySubKey
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subkey, $true)
+        if ($null -eq $key) { return }
+        $valueName = $null
+        foreach ($existingName in $key.GetValueNames()) {
+            if ([string]::Equals($existingName, 'Path', [StringComparison]::OrdinalIgnoreCase)) {
+                $valueName = $existingName
+                break
+            }
+        }
+        if ($null -ne $valueName) { $key.DeleteValue($valueName, $false) }
+    }
+    finally {
+        if ($null -ne $key) { $key.Close() }
+    }
+}
+
+# Update-ProcessPath: edits only the current process $env:Path (never
+# rebuilds from machine+user PATH). -Add appends when no matching entry is
+# present; -Remove drops all matching entries. Uses the same pure split/key
+# rules as the registry helpers so behavior is consistent.
+function Update-ProcessPath {
+    param (
+        [switch]$Add,
+        [switch]$Remove,
+        [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$Entry
+    )
+    if (($Add.IsPresent -and $Remove.IsPresent) -or ((-not $Add.IsPresent) -and (-not $Remove.IsPresent))) {
+        throw 'Update-ProcessPath requires exactly one of -Add or -Remove.'
+    }
+    $current = [string]$env:Path
+    if ($Add) {
+        $newValue = Add-PathValueEntry -RawValue $current -Entry $Entry
+        if (-not [string]::Equals($newValue, $current, [StringComparison]::Ordinal)) { $env:Path = $newValue }
+    }
+    else {
+        $result = Remove-PathValueEntry -RawValue $current -Entry $Entry
+        if ($result.Removed) { $env:Path = $result.Value }
+    }
+}
+
+# Send-EnvironmentChangeBroadcast: best-effort WM_SETTINGCHANGE broadcast to
+# HWND_BROADCAST so Explorer/new terminals see the updated user PATH. Any
+# failure (type unavailable, timeout, exception) only warns; it never changes
+# the install exit code.
+function Send-EnvironmentChangeBroadcast {
+    if (-not $script:NativeEnvironmentReady) {
+        Write-Warning 'Could not broadcast the environment change (SendMessageTimeoutW unavailable); open a new terminal or sign out and back in to refresh PATH.'
+        return
+    }
+    try {
+        $result = [IntPtr]::Zero
+        # HWND_BROADCAST=0xFFFF, WM_SETTINGCHANGE=0x001A, SMTO_ABORTIFHUNG=0x0002, 5000 ms.
+        $returnValue = [JigglerInstaller.NativeEnvironment]::SendMessageTimeoutW([IntPtr]65535, [uint32]0x001A, [IntPtr]::Zero, 'Environment', [uint32]0x0002, [uint32]5000, [ref]$result)
+        if ($returnValue -eq [IntPtr]::Zero) {
+            Write-Warning 'Broadcast of the environment change timed out or failed; open a new terminal or sign out and back in to refresh PATH.'
+        }
+    }
+    catch {
+        Write-Warning "Could not broadcast the environment change: $($_.Exception.Message)"
+    }
+}
+
+# Add-InstallDirToUserPath: main-facing advanced function. Returns one of
+# Added | AlreadyPresent | WouldAdd. Present -> no write/broadcast/process-env
+# change. Otherwise gates the write through ShouldProcess, preserves the
+# existing value kind (new values are REG_EXPAND_SZ), appends the entry,
+# updates the current process PATH, then broadcasts. A declined -Confirm
+# throws; read/write errors propagate for main to wrap as incomplete.
+function Add-InstallDirToUserPath {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$InstallDir,
+        [string]$RegistrySubKey = 'Environment'
+    )
+    $subkey = Assert-PathRegistrySubKey -RegistrySubKey $RegistrySubKey
+    $entry = $InstallDir
+    $current = Read-UserPathValue -RegistrySubKey $subkey
+    $existingRaw = ''
+    if ($current.Exists) { $existingRaw = [string]$current.Value }
+    $newRaw = Add-PathValueEntry -RawValue $existingRaw -Entry $entry
+    if ([string]::Equals($newRaw, $existingRaw, [StringComparison]::Ordinal)) {
+        return 'AlreadyPresent'
+    }
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    if ($current.Exists) { $kind = $current.Kind }
+    $target = "HKCU\$subkey\Path"
+    if (-not $PSCmdlet.ShouldProcess($target, "Add '$entry' to user PATH")) {
+        if ($WhatIfPreference) { return 'WouldAdd' }
+        throw "Adding '$entry' to the user PATH was declined."
+    }
+    Write-UserPathValue -RegistrySubKey $subkey -Value $newRaw -Kind $kind
+    Update-ProcessPath -Add -Entry $entry
+    Send-EnvironmentChangeBroadcast
+    return 'Added'
+}
+
+# Remove-InstallDirFromUserPath: main-facing advanced function. Returns one
+# of Removed | NotPresent | WouldRemove. Missing value/no matching entry ->
+# NotPresent with no changes. Otherwise gates removal through ShouldProcess,
+# removes every matching entry (deleting Path when empty, preserving kind and
+# other values), updates current process PATH, then broadcasts. A declined
+# -Confirm throws; registry errors propagate for main to wrap as incomplete.
+function Remove-InstallDirFromUserPath {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$InstallDir,
+        [string]$RegistrySubKey = 'Environment'
+    )
+    $subkey = Assert-PathRegistrySubKey -RegistrySubKey $RegistrySubKey
+    $entry = $InstallDir
+    $current = Read-UserPathValue -RegistrySubKey $subkey
+    if (-not $current.Exists) { return 'NotPresent' }
+    $raw = [string]$current.Value
+    $result = Remove-PathValueEntry -RawValue $raw -Entry $entry
+    if (-not $result.Removed) { return 'NotPresent' }
+    $target = "HKCU\$subkey\Path"
+    if (-not $PSCmdlet.ShouldProcess($target, "Remove '$entry' from user PATH")) {
+        if ($WhatIfPreference) { return 'WouldRemove' }
+        throw "Removing '$entry' from the user PATH was declined."
+    }
+    if ([string]::IsNullOrEmpty($result.Value)) {
+        Remove-UserPathValue -RegistrySubKey $subkey
+    }
+    else {
+        Write-UserPathValue -RegistrySubKey $subkey -Value $result.Value -Kind $current.Kind
+    }
+    Update-ProcessPath -Remove -Entry $entry
+    Send-EnvironmentChangeBroadcast
+    return 'Removed'
 }
 
 # --- Progress UX -----------------------------------------------------------
@@ -621,246 +1006,287 @@ function Get-InstallVersionLabel {
     return '(local build)'
 }
 
-# Main body. Cleanup state lives in $script: vars, set before try so the
-# finally block never trips StrictMode on uninitialised variables.
-$script:DownloadTempDir = $null
-$script:CopyTempPath = $null
-$script:BackupTempPath = $null
-$script:BackupParentDir = $null
-$script:StoppedInstance = $false
-$exitCode = 0
-try {
-    Set-StrictMode -Version Latest
-    $ErrorActionPreference = 'Stop'
-    $ProgressPreference = 'SilentlyContinue' # PS 5.1 download progress bar is very slow
-    # PS 5.1 defaults to older TLS; additively force 1.2 for GitHub.
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA environment variable is not set; cannot determine the per-user install directory.' }
-    if ($Purge -and -not $Uninstall) { throw '-Purge requires -Uninstall.' } # unreachable via sets; defence in depth
-    $installDirFull = Assert-InstallDirSafe -Path $InstallDir
-    $targetExePath = Join-Path $installDirFull 'jiggler.exe'
-    $programsFolder = [Environment]::GetFolderPath('Programs')
-    if ([string]::IsNullOrWhiteSpace($programsFolder)) { throw 'Could not determine the per-user Start Menu Programs folder.' }
-    $shortcutPath = Join-Path $programsFolder 'Jiggler.lnk'
+# Dot-source seam (testing only): helpers are callable without running
+# the installer main body, its try/catch/finally cleanup, or exit.
+if ($MyInvocation.InvocationName -ne '.') {
+    # Main body. Cleanup state lives in $script: vars, set before try so the
+    # finally block never trips StrictMode on uninitialised variables.
+    $script:DownloadTempDir = $null
+    $script:CopyTempPath = $null
+    $script:BackupTempPath = $null
+    $script:BackupParentDir = $null
+    $script:StoppedInstance = $false
+    $exitCode = 0
+    try {
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue' # PS 5.1 download progress bar is very slow
+        # PS 5.1 defaults to older TLS; additively force 1.2 for GitHub.
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA environment variable is not set; cannot determine the per-user install directory.' }
+        if ($Purge -and -not $Uninstall) { throw '-Purge requires -Uninstall.' } # unreachable via sets; defence in depth
+        # Reject PATH-unsafe characters on the raw value first so '"', CR/LF,
+        # etc. get the clear PATH-safety error instead of a generic Get-FullPath
+        # exception; then re-check the normalized path after Assert-InstallDirSafe.
+        # Checked before any network/stop work so a bad -InstallDir fails early.
+        Assert-PathEntrySafe -Entry $InstallDir
+        $installDirFull = Assert-InstallDirSafe -Path $InstallDir
+        Assert-PathEntrySafe -Entry $installDirFull
+        # Validate the internal/testing PATH registry subkey before any registry
+        # access or mutation (pattern check also exists as a parameter attribute).
+        $PathRegistrySubKey = Assert-PathRegistrySubKey -RegistrySubKey $PathRegistrySubKey
+        $targetExePath = Join-Path $installDirFull 'jiggler.exe'
+        $programsFolder = [Environment]::GetFolderPath('Programs')
+        if ([string]::IsNullOrWhiteSpace($programsFolder)) { throw 'Could not determine the per-user Start Menu Programs folder.' }
+        $shortcutPath = Join-Path $programsFolder 'Jiggler.lnk'
 
-    if ($Uninstall) {
-        if (-not $WhatIfPreference) { Write-Host 'Uninstalling Jiggler ...' }
-        Stop-JigglerAtPath -TargetExePath $targetExePath -WhatIf:$WhatIfPreference
-        Remove-JigglerShortcut -ShortcutPath $shortcutPath -WhatIf:$WhatIfPreference
-        if (Test-Path -LiteralPath $installDirFull) {
-            if ($PSCmdlet.ShouldProcess($installDirFull, 'Remove install directory')) {
-                Remove-Item -LiteralPath $installDirFull -Recurse -Force -ErrorAction Stop
-            }
-        }
-        else { Write-Host "Jiggler is not installed at '$installDirFull' (nothing to remove)." }
-        if ($Purge) {
-            # Extra guard: purge dir must be exactly %LOCALAPPDATA%\Jiggler,
-            # compared on canonical paths so 8.3/junction spellings of either
-            # side cannot disguise a different directory.
-            $purgeFull = Get-FullPath -Path (Join-Path $env:LOCALAPPDATA 'Jiggler')
-            $purgeCanon = Get-CanonicalPath -Path $purgeFull
-            $localCanon = Get-CanonicalPath -Path $env:LOCALAPPDATA
-            if (((Split-Path -Path $purgeCanon -Leaf) -ne 'Jiggler') -or (-not [string]::Equals((Split-Path -Path $purgeCanon -Parent), $localCanon, [StringComparison]::OrdinalIgnoreCase))) {
-                throw "Refusing to purge '$purgeFull': it is not exactly the Jiggler config directory under LOCALAPPDATA."
-            }
-            if (Test-Path -LiteralPath $purgeFull) {
-                if ($PSCmdlet.ShouldProcess($purgeFull, 'Remove Jiggler config directory (-Purge)')) {
-                    Remove-Item -LiteralPath $purgeFull -Recurse -Force -ErrorAction Stop
+        if ($Uninstall) {
+            if (-not $WhatIfPreference) { Write-Host 'Uninstalling Jiggler ...' }
+            Stop-JigglerAtPath -TargetExePath $targetExePath -WhatIf:$WhatIfPreference
+            Remove-JigglerShortcut -ShortcutPath $shortcutPath -WhatIf:$WhatIfPreference
+            if (Test-Path -LiteralPath $installDirFull) {
+                if ($PSCmdlet.ShouldProcess($installDirFull, 'Remove install directory')) {
+                    Remove-Item -LiteralPath $installDirFull -Recurse -Force -ErrorAction Stop
                 }
             }
-            else { Write-Host "Config directory '$purgeFull' does not exist (nothing to purge)." }
-        }
-        if ($WhatIfPreference) { Write-Host 'WhatIf: uninstall would remove the items listed above; nothing was removed.' }
-        else { Write-Host 'Jiggler uninstalled.' }
-    }
-    else {
-        # Manual version re-check (one leading v stripped), on top of ValidatePattern.
-        $versionClean = ''
-        if (-not [string]::IsNullOrWhiteSpace($Version)) {
-            $versionClean = $Version
-            if ($versionClean.StartsWith('v')) { $versionClean = $versionClean.Substring(1) }
-            if ($versionClean -notmatch '^\d+\.\d+\.\d+$') {
-                throw "Invalid -Version '$Version'. Use strict X.Y.Z (optionally prefixed with v), for example -Version 1.2.3."
+            else { Write-Host "Jiggler is not installed at '$installDirFull' (nothing to remove)." }
+            # Remove the install-dir user PATH entry after file removal and before
+            # -Purge: a PATH failure aborts here (exit 1) so config is preserved
+            # for a retry; uninstall stays idempotent when the dir is already gone.
+            $pathStatus = $null
+            try {
+                $pathStatus = Remove-InstallDirFromUserPath -InstallDir $installDirFull -RegistrySubKey $PathRegistrySubKey -WhatIf:$WhatIfPreference
             }
-        }
-        # Validate local source up front: resolvable, .exe, non-empty, MZ
-        # header (rejects text files). No fixed name: release assets differ.
-        $localSourceFull = ''
-        if ($PSCmdlet.ParameterSetName -eq 'Local') {
-            $localSourceFull = (Resolve-Path -LiteralPath $SourcePath -ErrorAction Stop).ProviderPath
-            if ([IO.Path]::GetExtension($localSourceFull) -ne '.exe') { throw "SourcePath '$localSourceFull' is not an .exe file." }
-            if ((Get-Item -LiteralPath $localSourceFull -ErrorAction Stop).Length -le 0) { throw "SourcePath '$localSourceFull' is empty." }
-            $stream = [IO.File]::OpenRead($localSourceFull)
-            try { $byte1 = $stream.ReadByte(); $byte2 = $stream.ReadByte() }
-            finally { $stream.Dispose() }
-            if (($byte1 -ne 0x4D) -or ($byte2 -ne 0x5A)) { throw "SourcePath '$localSourceFull' does not look like a Windows executable (missing MZ header)." }
-        }
-        # Resolve + acquire + verify BEFORE stopping anything (a failed
-        # download must not kill a running app). This window really runs
-        # even under -WhatIf (steps 1-2 are read-only/network), so clear the
-        # script-scope preference here - Get-FileHash returns nothing under
-        # -WhatIf - and restore it in finally for the gated mutations below.
-        # The download temp dir created in this window is always removed by
-        # the outer finally, so -WhatIf still leaves no trace.
-        $release = $null
-        $savedWhatIfPreference = $WhatIfPreference
-        $WhatIfPreference = $false
-        try {
-            if ($PSCmdlet.ParameterSetName -eq 'Download') {
-                Start-ProgressPhase -Label 'Resolving release'
-                $release = Resolve-Release -Repo $GitHubRepo -RequestedVersion $versionClean
-                Complete-ProgressPhase
+            catch {
+                if (-not $WhatIfPreference) { throw "Uninstall incomplete - re-run to repair: failed to remove '$installDirFull' from user PATH: $($_.Exception.Message)" }
+                throw
             }
-            # Version label: resolved release version (download), else local
-            # filename pattern / guarded --version probe / "(local build)".
-            # Probe is skipped under the caller's -WhatIf (saved preference).
-            if ($PSCmdlet.ParameterSetName -eq 'Local') {
-                $versionLabel = Get-InstallVersionLabel -SourcePath $localSourceFull -AllowProbe:(-not $savedWhatIfPreference)
-            }
-            else { $versionLabel = [string]$release.Version }
-            # Wording choice: "Would install ..." under -WhatIf (mirrors the
-            # Would-install phase label below; clearer than a [WhatIf] tag).
-            # NB: $savedWhatIfPreference, not $WhatIfPreference (cleared here).
-            if ($savedWhatIfPreference) { Write-Host "Would install Jiggler version $versionLabel ..." }
-            else { Write-Host "Installing Jiggler version $versionLabel ..." }
-            if ($PSCmdlet.ParameterSetName -eq 'Local') { $verifiedBinary = Get-VerifiedBinary -LocalSourcePath $localSourceFull }
-            else { $verifiedBinary = Get-VerifiedBinary -Release $release }
-        }
-        finally {
-            $WhatIfPreference = $savedWhatIfPreference
-        }
-        $installPhaseLabel = "Installing to $installDirFull"
-        if ($WhatIfPreference) { $installPhaseLabel = "Would install to $installDirFull" }
-        Start-ProgressPhase -Label $installPhaseLabel
-        Stop-JigglerAtPath -TargetExePath $targetExePath -WhatIf:$WhatIfPreference
-        # Copy to a sibling temp inside InstallDir, then same-volume rename
-        # onto jiggler.exe: crash leaves old exe or none, never truncated.
-        $didCopy = $false
-        if ($PSCmdlet.ShouldProcess($targetExePath, 'Install Jiggler binary')) {
-            # Literal .NET IO throughout: New-Item -Path / Copy-Item -Destination
-            # are wildcard interpolated on 5.1 and break on [ ] in InstallDir.
-            if (-not (Test-Path -LiteralPath $installDirFull)) {
-                [void][IO.Directory]::CreateDirectory($installDirFull)
-            }
-            $script:CopyTempPath = Join-Path $installDirFull ('.jiggler.exe.tmp-' + [guid]::NewGuid().ToString('N'))
-            [IO.File]::Copy($verifiedBinary, $script:CopyTempPath, $true)
-            # Same-volume rename onto the target: Replace atomically swaps over
-            # an existing exe (5.1 File.Move has no overwrite overload). Its
-            # backup argument must be a real path on .NET Framework (null is
-            # only accepted on .NET Core), so swap via a GUID sibling backup
-            # and delete it afterwards. The backup path is tracked in
-            # $script:BackupTempPath so main's finally can retry the delete
-            # (leaf-prefix + parent guarded) if this delete fails or a later
-            # step throws; it is cleared here once deletion succeeds.
-            if ([IO.File]::Exists($targetExePath)) {
-                $backupPath = $targetExePath + '.bak-' + [guid]::NewGuid().ToString('N')
-                $script:BackupTempPath = $backupPath
-                $script:BackupParentDir = $installDirFull
-                [IO.File]::Replace($script:CopyTempPath, $targetExePath, $backupPath)
-                try {
-                    [IO.File]::Delete($backupPath)
-                    $script:BackupTempPath = $null
-                    $script:BackupParentDir = $null
+            if ($Purge) {
+                # Extra guard: purge dir must be exactly %LOCALAPPDATA%\Jiggler,
+                # compared on canonical paths so 8.3/junction spellings of either
+                # side cannot disguise a different directory.
+                $purgeFull = Get-FullPath -Path (Join-Path $env:LOCALAPPDATA 'Jiggler')
+                $purgeCanon = Get-CanonicalPath -Path $purgeFull
+                $localCanon = Get-CanonicalPath -Path $env:LOCALAPPDATA
+                if (((Split-Path -Path $purgeCanon -Leaf) -ne 'Jiggler') -or (-not [string]::Equals((Split-Path -Path $purgeCanon -Parent), $localCanon, [StringComparison]::OrdinalIgnoreCase))) {
+                    throw "Refusing to purge '$purgeFull': it is not exactly the Jiggler config directory under LOCALAPPDATA."
                 }
-                catch { Write-Warning "Installed but could not delete replace-backup '$backupPath': $($_.Exception.Message)" }
-            }
-            else { [IO.File]::Move($script:CopyTempPath, $targetExePath) }
-            $script:CopyTempPath = $null
-            $didCopy = $true
-            # Hash-verified payload; unblocking avoids a guaranteed SmartScreen prompt.
-            try { Unblock-File -LiteralPath $targetExePath -ErrorAction Stop }
-            catch { Write-Warning "Installed but could not unblock '$targetExePath' (SmartScreen may prompt on first launch): $($_.Exception.Message)" }
-        }
-        elseif (-not $WhatIfPreference) {
-            # User answered No at a -Confirm prompt for the copy. Abort before
-            # the shortcut step: continuing would create a dangling shortcut
-            # (fresh install) and print a false "installed" success + exit 0.
-            # Exit 1 via the outer catch: declined means not installed by this
-            # run (scripts must not treat it as success); any previously
-            # installed exe is left byte-identical by this abort.
-            throw "Install copy to '$targetExePath' was declined; aborting before shortcut creation. Nothing was installed by this run (any previously installed exe is unchanged)."
-        }
-        # Under -WhatIf the phase genuinely did not run: complete as [WhatIf].
-        if ($WhatIfPreference) { Complete-ProgressPhase -Status 'WhatIf' } else { Complete-ProgressPhase }
-        # Shortcut after the exe exists; failure = incomplete install, and
-        # re-running (idempotent) repairs it.
-        try { New-JigglerShortcut -ExePath $targetExePath -InstallDir $installDirFull -ShortcutPath $shortcutPath -WhatIf:$WhatIfPreference }
-        catch {
-            if (-not $WhatIfPreference) { throw "Install incomplete - re-run to repair: failed to create the Start Menu shortcut '$shortcutPath': $($_.Exception.Message)" }
-            throw
-        }
-        # Launch prompt: skipped for -NoLaunch/-WhatIf/non-interactive hosts.
-        $shouldPrompt = $true
-        if ($NoLaunch -or $WhatIfPreference) { $shouldPrompt = $false }
-        if ($shouldPrompt -and ((-not [Environment]::UserInteractive) -or [Console]::IsInputRedirected)) { $shouldPrompt = $false }
-        if ($shouldPrompt -and $didCopy) {
-            $answer = Read-Host 'Launch Jiggler now? [Y/n]'
-            if ([string]::IsNullOrWhiteSpace($answer) -or ($answer -like 'y*')) {
-                try {
-                    if ($PSCmdlet.ShouldProcess($targetExePath, 'Launch Jiggler')) {
-                        Start-Process -FilePath $targetExePath -WorkingDirectory $installDirFull -ErrorAction Stop
+                if (Test-Path -LiteralPath $purgeFull) {
+                    if ($PSCmdlet.ShouldProcess($purgeFull, 'Remove Jiggler config directory (-Purge)')) {
+                        Remove-Item -LiteralPath $purgeFull -Recurse -Force -ErrorAction Stop
                     }
                 }
-                catch { Write-Warning "Jiggler was installed but launching it failed: $($_.Exception.Message)" } # install already succeeded
+                else { Write-Host "Config directory '$purgeFull' does not exist (nothing to purge)." }
+            }
+            if ($WhatIfPreference) { Write-Host 'WhatIf: uninstall would remove the items listed above; nothing was removed.' }
+            else {
+                Write-Host 'Jiggler uninstalled.'
+                if ($pathStatus -eq 'Removed') { Write-Host "User PATH: removed '$installDirFull' from the user PATH. Open a new terminal to see the change." }
+                elseif ($pathStatus -eq 'NotPresent') { Write-Host "User PATH: '$installDirFull' was not on the user PATH (nothing to remove)." }
             }
         }
-        if ($WhatIfPreference) { Write-Host 'WhatIf: install would proceed as described above; no changes were made.' }
         else {
-            Write-Host "Jiggler version $versionLabel installed to '$targetExePath'."
-            if ($null -ne $release) { Write-Host 'Mode: download, SHA256 verified.' }
-            else { Write-Host "Mode: local source '$localSourceFull'." }
-            Write-Host "Start Menu shortcut: '$shortcutPath'."
-        }
-    }
-}
-catch {
-    Stop-SpinnerLine # end any animated line so the failure line starts clean
-    $failureMessage = $_.Exception.Message
-    if ([string]::IsNullOrWhiteSpace($failureMessage)) { $failureMessage = [string]$_ }
-    Write-Host "install.ps1 failed: $failureMessage"
-    if ($script:StoppedInstance) { Write-Host 'Note: a running Jiggler instance from the install directory was stopped; re-run install.ps1 to retry.' }
-    $exitCode = 1
-}
-finally {
-    # Guarded cleanup: download temp must sit directly under $env:TEMP with
-    # our leaf prefix, so a bug can never delete arbitrary paths.
-    if (-not [string]::IsNullOrWhiteSpace($script:DownloadTempDir)) {
-        try {
-            $tempFull = Get-FullPath -Path $script:DownloadTempDir
-            # Canonical comparison (8.3/junction-safe), same helper as Assert.
-            $tempCanon = Get-CanonicalPath -Path $tempFull
-            $isUnderTemp = [string]::Equals((Split-Path -Path $tempCanon -Parent), (Get-CanonicalPath -Path $env:TEMP), [StringComparison]::OrdinalIgnoreCase)
-            $hasOurPrefix = (Split-Path -Path $tempCanon -Leaf).StartsWith('JigglerInstall-', [StringComparison]::OrdinalIgnoreCase)
-            if ($isUnderTemp -and $hasOurPrefix -and (Test-Path -LiteralPath $tempFull)) {
-                # -WhatIf:$false: deleting our own temp must happen even under
-                # -WhatIf, or the acquisition temp dir would leak.
-                Remove-Item -LiteralPath $tempFull -Recurse -Force -WhatIf:$false -ErrorAction Stop
+            # Manual version re-check (one leading v stripped), on top of ValidatePattern.
+            $versionClean = ''
+            if (-not [string]::IsNullOrWhiteSpace($Version)) {
+                $versionClean = $Version
+                if ($versionClean.StartsWith('v')) { $versionClean = $versionClean.Substring(1) }
+                if ($versionClean -notmatch '^\d+\.\d+\.\d+$') {
+                    throw "Invalid -Version '$Version'. Use strict X.Y.Z (optionally prefixed with v), for example -Version 1.2.3."
+                }
+            }
+            # Validate local source up front: resolvable, .exe, non-empty, MZ
+            # header (rejects text files). No fixed name: release assets differ.
+            $localSourceFull = ''
+            if ($PSCmdlet.ParameterSetName -eq 'Local') {
+                $localSourceFull = (Resolve-Path -LiteralPath $SourcePath -ErrorAction Stop).ProviderPath
+                if ([IO.Path]::GetExtension($localSourceFull) -ne '.exe') { throw "SourcePath '$localSourceFull' is not an .exe file." }
+                if ((Get-Item -LiteralPath $localSourceFull -ErrorAction Stop).Length -le 0) { throw "SourcePath '$localSourceFull' is empty." }
+                $stream = [IO.File]::OpenRead($localSourceFull)
+                try { $byte1 = $stream.ReadByte(); $byte2 = $stream.ReadByte() }
+                finally { $stream.Dispose() }
+                if (($byte1 -ne 0x4D) -or ($byte2 -ne 0x5A)) { throw "SourcePath '$localSourceFull' does not look like a Windows executable (missing MZ header)." }
+            }
+            # Resolve + acquire + verify BEFORE stopping anything (a failed
+            # download must not kill a running app). This window really runs
+            # even under -WhatIf (steps 1-2 are read-only/network), so clear the
+            # script-scope preference here - Get-FileHash returns nothing under
+            # -WhatIf - and restore it in finally for the gated mutations below.
+            # The download temp dir created in this window is always removed by
+            # the outer finally, so -WhatIf still leaves no trace.
+            $release = $null
+            $savedWhatIfPreference = $WhatIfPreference
+            $WhatIfPreference = $false
+            try {
+                if ($PSCmdlet.ParameterSetName -eq 'Download') {
+                    Start-ProgressPhase -Label 'Resolving release'
+                    $release = Resolve-Release -Repo $GitHubRepo -RequestedVersion $versionClean
+                    Complete-ProgressPhase
+                }
+                # Version label: resolved release version (download), else local
+                # filename pattern / guarded --version probe / "(local build)".
+                # Probe is skipped under the caller's -WhatIf (saved preference).
+                if ($PSCmdlet.ParameterSetName -eq 'Local') {
+                    $versionLabel = Get-InstallVersionLabel -SourcePath $localSourceFull -AllowProbe:(-not $savedWhatIfPreference)
+                }
+                else { $versionLabel = [string]$release.Version }
+                # Wording choice: "Would install ..." under -WhatIf (mirrors the
+                # Would-install phase label below; clearer than a [WhatIf] tag).
+                # NB: $savedWhatIfPreference, not $WhatIfPreference (cleared here).
+                if ($savedWhatIfPreference) { Write-Host "Would install Jiggler version $versionLabel ..." }
+                else { Write-Host "Installing Jiggler version $versionLabel ..." }
+                if ($PSCmdlet.ParameterSetName -eq 'Local') { $verifiedBinary = Get-VerifiedBinary -LocalSourcePath $localSourceFull }
+                else { $verifiedBinary = Get-VerifiedBinary -Release $release }
+            }
+            finally {
+                $WhatIfPreference = $savedWhatIfPreference
+            }
+            $installPhaseLabel = "Installing to $installDirFull"
+            if ($WhatIfPreference) { $installPhaseLabel = "Would install to $installDirFull" }
+            Start-ProgressPhase -Label $installPhaseLabel
+            Stop-JigglerAtPath -TargetExePath $targetExePath -WhatIf:$WhatIfPreference
+            # Copy to a sibling temp inside InstallDir, then same-volume rename
+            # onto jiggler.exe: crash leaves old exe or none, never truncated.
+            $didCopy = $false
+            if ($PSCmdlet.ShouldProcess($targetExePath, 'Install Jiggler binary')) {
+                # Literal .NET IO throughout: New-Item -Path / Copy-Item -Destination
+                # are wildcard interpolated on 5.1 and break on [ ] in InstallDir.
+                if (-not (Test-Path -LiteralPath $installDirFull)) {
+                    [void][IO.Directory]::CreateDirectory($installDirFull)
+                }
+                $script:CopyTempPath = Join-Path $installDirFull ('.jiggler.exe.tmp-' + [guid]::NewGuid().ToString('N'))
+                [IO.File]::Copy($verifiedBinary, $script:CopyTempPath, $true)
+                # Same-volume rename onto the target: Replace atomically swaps over
+                # an existing exe (5.1 File.Move has no overwrite overload). Its
+                # backup argument must be a real path on .NET Framework (null is
+                # only accepted on .NET Core), so swap via a GUID sibling backup
+                # and delete it afterwards. The backup path is tracked in
+                # $script:BackupTempPath so main's finally can retry the delete
+                # (leaf-prefix + parent guarded) if this delete fails or a later
+                # step throws; it is cleared here once deletion succeeds.
+                if ([IO.File]::Exists($targetExePath)) {
+                    $backupPath = $targetExePath + '.bak-' + [guid]::NewGuid().ToString('N')
+                    $script:BackupTempPath = $backupPath
+                    $script:BackupParentDir = $installDirFull
+                    [IO.File]::Replace($script:CopyTempPath, $targetExePath, $backupPath)
+                    try {
+                        [IO.File]::Delete($backupPath)
+                        $script:BackupTempPath = $null
+                        $script:BackupParentDir = $null
+                    }
+                    catch { Write-Warning "Installed but could not delete replace-backup '$backupPath': $($_.Exception.Message)" }
+                }
+                else { [IO.File]::Move($script:CopyTempPath, $targetExePath) }
+                $script:CopyTempPath = $null
+                $didCopy = $true
+                # Hash-verified payload; unblocking avoids a guaranteed SmartScreen prompt.
+                try { Unblock-File -LiteralPath $targetExePath -ErrorAction Stop }
+                catch { Write-Warning "Installed but could not unblock '$targetExePath' (SmartScreen may prompt on first launch): $($_.Exception.Message)" }
+            }
+            elseif (-not $WhatIfPreference) {
+                # User answered No at a -Confirm prompt for the copy. Abort before
+                # the shortcut step: continuing would create a dangling shortcut
+                # (fresh install) and print a false "installed" success + exit 0.
+                # Exit 1 via the outer catch: declined means not installed by this
+                # run (scripts must not treat it as success); any previously
+                # installed exe is left byte-identical by this abort.
+                throw "Install copy to '$targetExePath' was declined; aborting before shortcut creation. Nothing was installed by this run (any previously installed exe is unchanged)."
+            }
+            # Under -WhatIf the phase genuinely did not run: complete as [WhatIf].
+            if ($WhatIfPreference) { Complete-ProgressPhase -Status 'WhatIf' } else { Complete-ProgressPhase }
+            # Shortcut after the exe exists; failure = incomplete install, and
+            # re-running (idempotent) repairs it.
+            try { New-JigglerShortcut -ExePath $targetExePath -InstallDir $installDirFull -ShortcutPath $shortcutPath -WhatIf:$WhatIfPreference }
+            catch {
+                if (-not $WhatIfPreference) { throw "Install incomplete - re-run to repair: failed to create the Start Menu shortcut '$shortcutPath': $($_.Exception.Message)" }
+                throw
+            }
+            # Add the install dir to per-user PATH after the exe + shortcut exist;
+            # a failure here = incomplete install (exe + shortcut remain) and a
+            # re-run (idempotent) retries the PATH step before the launch prompt.
+            $pathStatus = $null
+            try {
+                $pathStatus = Add-InstallDirToUserPath -InstallDir $installDirFull -RegistrySubKey $PathRegistrySubKey -WhatIf:$WhatIfPreference
+            }
+            catch {
+                if (-not $WhatIfPreference) { throw "Install incomplete - re-run to repair: failed to add '$installDirFull' to user PATH: $($_.Exception.Message)" }
+                throw
+            }
+            # Launch prompt: skipped for -NoLaunch/-WhatIf/non-interactive hosts.
+            $shouldPrompt = $true
+            if ($NoLaunch -or $WhatIfPreference) { $shouldPrompt = $false }
+            if ($shouldPrompt -and ((-not [Environment]::UserInteractive) -or [Console]::IsInputRedirected)) { $shouldPrompt = $false }
+            if ($shouldPrompt -and $didCopy) {
+                $answer = Read-Host 'Launch Jiggler now? [Y/n]'
+                if ([string]::IsNullOrWhiteSpace($answer) -or ($answer -like 'y*')) {
+                    try {
+                        if ($PSCmdlet.ShouldProcess($targetExePath, 'Launch Jiggler')) {
+                            Start-Process -FilePath $targetExePath -WorkingDirectory $installDirFull -ErrorAction Stop
+                        }
+                    }
+                    catch { Write-Warning "Jiggler was installed but launching it failed: $($_.Exception.Message)" } # install already succeeded
+                }
+            }
+            if ($WhatIfPreference) { Write-Host 'WhatIf: install would proceed as described above; no changes were made.' }
+            else {
+                Write-Host "Jiggler version $versionLabel installed to '$targetExePath'."
+                if ($null -ne $release) { Write-Host 'Mode: download, SHA256 verified.' }
+                else { Write-Host "Mode: local source '$localSourceFull'." }
+                Write-Host "Start Menu shortcut: '$shortcutPath'."
+                if ($pathStatus -eq 'Added') { Write-Host "User PATH: added '$installDirFull' to HKCU\$PathRegistrySubKey\Path. Open a new terminal to use 'jiggler' from anywhere." }
+                elseif ($pathStatus -eq 'AlreadyPresent') { Write-Host "User PATH: '$installDirFull' is already on the user PATH (no change)." }
             }
         }
-        catch { Write-Warning "Could not clean up download temp directory '$($script:DownloadTempDir)': $($_.Exception.Message)" }
     }
-    if (-not [string]::IsNullOrWhiteSpace($script:CopyTempPath)) {
-        try {
-            if (Test-Path -LiteralPath $script:CopyTempPath) { Remove-Item -LiteralPath $script:CopyTempPath -Force -WhatIf:$false -ErrorAction Stop }
-        }
-        catch { Write-Warning "Could not clean up copy temp file '$($script:CopyTempPath)': $($_.Exception.Message)" }
+    catch {
+        Stop-SpinnerLine # end any animated line so the failure line starts clean
+        $failureMessage = $_.Exception.Message
+        if ([string]::IsNullOrWhiteSpace($failureMessage)) { $failureMessage = [string]$_ }
+        Write-Host "install.ps1 failed: $failureMessage"
+        if ($script:StoppedInstance) { Write-Host 'Note: a running Jiggler instance from the install directory was stopped; re-run install.ps1 to retry.' }
+        $exitCode = 1
     }
-    # Replace-backup retry: only ever delete the exact tracked sibling backup
-    # (leaf prefix jiggler.exe.bak- in the recorded install dir, canonical
-    # comparison) - never a wildcard sweep of the install dir.
-    if (-not [string]::IsNullOrWhiteSpace($script:BackupTempPath)) {
-        try {
-            $bakFull = Get-FullPath -Path $script:BackupTempPath
-            $bakLeafOk = (Split-Path -Path $bakFull -Leaf).StartsWith('jiggler.exe.bak-', [StringComparison]::OrdinalIgnoreCase)
-            $bakParentOk = $false
-            if (-not [string]::IsNullOrWhiteSpace($script:BackupParentDir)) {
-                $bakParentOk = [string]::Equals((Get-CanonicalPath -Path (Split-Path -Path $bakFull -Parent)), (Get-CanonicalPath -Path $script:BackupParentDir), [StringComparison]::OrdinalIgnoreCase)
+    finally {
+        # Guarded cleanup: download temp must sit directly under $env:TEMP with
+        # our leaf prefix, so a bug can never delete arbitrary paths.
+        if (-not [string]::IsNullOrWhiteSpace($script:DownloadTempDir)) {
+            try {
+                $tempFull = Get-FullPath -Path $script:DownloadTempDir
+                # Canonical comparison (8.3/junction-safe), same helper as Assert.
+                $tempCanon = Get-CanonicalPath -Path $tempFull
+                $isUnderTemp = [string]::Equals((Split-Path -Path $tempCanon -Parent), (Get-CanonicalPath -Path $env:TEMP), [StringComparison]::OrdinalIgnoreCase)
+                $hasOurPrefix = (Split-Path -Path $tempCanon -Leaf).StartsWith('JigglerInstall-', [StringComparison]::OrdinalIgnoreCase)
+                if ($isUnderTemp -and $hasOurPrefix -and (Test-Path -LiteralPath $tempFull)) {
+                    # -WhatIf:$false: deleting our own temp must happen even under
+                    # -WhatIf, or the acquisition temp dir would leak.
+                    Remove-Item -LiteralPath $tempFull -Recurse -Force -WhatIf:$false -ErrorAction Stop
+                }
             }
-            if ($bakLeafOk -and $bakParentOk -and (Test-Path -LiteralPath $bakFull)) {
-                Remove-Item -LiteralPath $bakFull -Force -WhatIf:$false -ErrorAction Stop
-            }
+            catch { Write-Warning "Could not clean up download temp directory '$($script:DownloadTempDir)': $($_.Exception.Message)" }
         }
-        catch { Write-Warning "Could not clean up replace-backup file '$($script:BackupTempPath)': $($_.Exception.Message)" }
+        if (-not [string]::IsNullOrWhiteSpace($script:CopyTempPath)) {
+            try {
+                if (Test-Path -LiteralPath $script:CopyTempPath) { Remove-Item -LiteralPath $script:CopyTempPath -Force -WhatIf:$false -ErrorAction Stop }
+            }
+            catch { Write-Warning "Could not clean up copy temp file '$($script:CopyTempPath)': $($_.Exception.Message)" }
+        }
+        # Replace-backup retry: only ever delete the exact tracked sibling backup
+        # (leaf prefix jiggler.exe.bak- in the recorded install dir, canonical
+        # comparison) - never a wildcard sweep of the install dir.
+        if (-not [string]::IsNullOrWhiteSpace($script:BackupTempPath)) {
+            try {
+                $bakFull = Get-FullPath -Path $script:BackupTempPath
+                $bakLeafOk = (Split-Path -Path $bakFull -Leaf).StartsWith('jiggler.exe.bak-', [StringComparison]::OrdinalIgnoreCase)
+                $bakParentOk = $false
+                if (-not [string]::IsNullOrWhiteSpace($script:BackupParentDir)) {
+                    $bakParentOk = [string]::Equals((Get-CanonicalPath -Path (Split-Path -Path $bakFull -Parent)), (Get-CanonicalPath -Path $script:BackupParentDir), [StringComparison]::OrdinalIgnoreCase)
+                }
+                if ($bakLeafOk -and $bakParentOk -and (Test-Path -LiteralPath $bakFull)) {
+                    Remove-Item -LiteralPath $bakFull -Force -WhatIf:$false -ErrorAction Stop
+                }
+            }
+            catch { Write-Warning "Could not clean up replace-backup file '$($script:BackupTempPath)': $($_.Exception.Message)" }
+        }
     }
+    exit $exitCode
 }
-exit $exitCode

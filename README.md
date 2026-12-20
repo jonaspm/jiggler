@@ -21,7 +21,7 @@ Supported platform: **Windows 10/11 x64**, built with stable Rust and the MSVC t
 
 ## Install
 
-Optional per-user installer (`install.ps1` in the repository root; Windows PowerShell 5.1 or PowerShell 7). It copies `jiggler.exe` to `%LOCALAPPDATA%\Programs\Jiggler` and creates one Start Menu shortcut — no desktop icon, autostart entry, service, registry change, or administrator rights. The app still starts **OFF** every launch.
+Optional per-user installer (`install.ps1` in the repository root; Windows PowerShell 5.1 or PowerShell 7). It copies `jiggler.exe` to `%LOCALAPPDATA%\Programs\Jiggler`, creates one Start Menu shortcut, and adds the install directory to your per-user PATH (`HKCU\Environment`) — no desktop icon, autostart entry, service, machine PATH, or administrator rights. The app still starts **OFF** every launch.
 
 Paste this one line into PowerShell to download and run the installer — no clone needed (installs the latest release and prompts to launch at the end):
 
@@ -44,7 +44,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -SourcePath .\target\x86_
 
 - **Force-stop warning:** installing (or uninstalling) force-stops a running Jiggler **from the install directory** before overwriting/removing the executable — the tray app has no graceful remote quit, so any in-progress Settings dialog is discarded. Re-running the installer is always safe (install, upgrade, and downgrade take the same path).
 - **Other copies are left alone:** only the install-directory instance is stopped. A portable copy running from another path is warned about and left running; quit it first, or the installed copy will exit silently when launched (one instance per session).
-- **Config is preserved:** install and plain uninstall never touch `%LOCALAPPDATA%\Jiggler\config.toml` or the log. Uninstall with `.\install.ps1 -Uninstall` (removes the executable directory and Start Menu shortcut); add `-Purge` (`-Uninstall -Purge`) to also delete the config directory.
+- **Config is preserved:** install and plain uninstall never touch `%LOCALAPPDATA%\Jiggler\config.toml` or the log. Uninstall with `.\install.ps1 -Uninstall` (removes the executable directory, Start Menu shortcut, and user PATH entry); add `-Purge` (`-Uninstall -Purge`) to also delete the config directory.
+- **User PATH:** installing adds the install directory to your per-user PATH (`HKCU\Environment`) so new terminals can run `jiggler` from anywhere. `-Uninstall` and `-Uninstall -Purge` remove the entry; `-WhatIf` previews the add/remove without writing. A custom `-InstallDir` must be passed again on uninstall so the same directory is removed from PATH and disk. Already-open terminals keep the old PATH; open a new terminal (or sign out and back in if the environment broadcast was ignored).
 - **Preview and options:** `-WhatIf` resolves/downloads/verifies but changes nothing; `-NoLaunch` skips the launch prompt (use it in scripts); `-InstallDir` overrides the install directory (leaf folder must be `Jiggler`).
 - **Unsigned script/executable:** `install.ps1` and the release executable are unsigned, so SmartScreen may warn on first run. The `-ExecutionPolicy Bypass` in the commands above applies to that one invocation only (the script never changes machine policy); alternatively run `Unblock-File .\install.ps1` first and unblock the downloaded executable.
 
@@ -141,6 +142,8 @@ Jiggler registers one global shortcut that toggles jiggling ON/OFF. The default 
 
 The same `jiggler.exe` accepts subcommands when launched with arguments. Running with **no arguments is unchanged**: it starts the tray app (OFF) as before. There are no lifecycle commands — the CLI never launches or quits the tray.
 
+After installing with `install.ps1`, the install directory is on your per-user PATH (`HKCU\Environment`), so `jiggler` works from anywhere in a new terminal; an already-open terminal keeps its old PATH.
+
 | Command | Meaning |
 | --- | --- |
 | `jiggler.exe status` | Enabled state + effective config + runtime info (pid, uptime, paths) |
@@ -196,6 +199,7 @@ jiggler.exe status --human
 
 ## Troubleshooting
 
+- **`jiggler` is not recognized:** open a new terminal so it picks up the updated user PATH (already-open terminals keep the old PATH; sign out and back in if needed). If it still fails, check that the install directory is on your user PATH (`HKCU\Environment`).
 - **No tray icon:** open notification-area overflow. If Explorer was restarted, the app should re-register automatically; otherwise quit and relaunch.
 - **Second launch does nothing:** another instance already owns the interactive session. Use the existing tray icon.
 - **Shortcut does nothing:** another application may already own the combination. Check `%LOCALAPPDATA%\Jiggler\jiggler.log` for the registration error, then pick a different combination in Settings or use the tray menu.
