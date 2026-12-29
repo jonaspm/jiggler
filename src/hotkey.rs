@@ -741,18 +741,27 @@ mod tests {
                 move_x: 0,
                 move_y: 100,
                 hotkey: Hotkey::Disabled,
+                ..Config::default()
             },
         ] {
             let text = encode_config(&config);
             assert_eq!(parse_config_text(&text).unwrap(), config);
         }
         let text = encode_config(&Config::default());
-        assert!(text.ends_with("hotkey = \"Ctrl+Alt+J\"\n"), "{text:?}");
+        assert!(
+            text.contains("\nhotkey = \"Ctrl+Alt+J\"\n"),
+            "unexpected text: {text:?}"
+        );
+        assert!(text.ends_with("toast_alpha = 178\n"), "{text:?}");
         let disabled = Config {
             hotkey: Hotkey::Disabled,
             ..Config::default()
         };
-        assert!(encode_config(&disabled).ends_with("hotkey = \"\"\n"));
+        assert!(
+            encode_config(&disabled).contains("\nhotkey = \"\"\n"),
+            "unexpected text: {}",
+            encode_config(&disabled)
+        );
     }
 
     /// A rejected shortcut is a parse error so `load_from` falls back safely.

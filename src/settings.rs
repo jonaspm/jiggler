@@ -12,7 +12,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
-use windows_sys::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETREADONLY, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, EM_LIMITTEXT, EM_SETREADONLY, EM_SETSEL, ICC_BAR_CLASSES,
+    INITCOMMONCONTROLSEX, TBM_SETLINESIZE, TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGEMAX,
+    TBM_SETRANGEMIN, TBM_SETTICFREQ, TBS_AUTOTICKS,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_F4,
@@ -23,15 +27,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetDlgItemTextW, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect, IsChild,
     IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW, DM_SETDEFID, EN_CHANGE,
-    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDCANCEL, IDC_ARROW, IDOK, MSG,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, UNICODE_NOCHAR,
-    WM_CHAR, WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_CUT, WM_DEADCHAR, WM_GETDLGCODE,
-    WM_KEYDOWN, WM_KEYUP, WM_NCCREATE, WM_NCDESTROY, WM_PASTE, WM_SETFONT, WM_SYSCHAR,
-    WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNDO, WM_UNICHAR, WNDCLASSW, WNDPROC, WS_BORDER,
+    SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_PUSHBUTTON, CREATESTRUCTW, DM_SETDEFID, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA,
+    GWLP_WNDPROC, HMENU, IDCANCEL, IDC_ARROW, IDOK, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, UNICODE_NOCHAR, WM_CHAR, WM_CLEAR, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_CUT, WM_DEADCHAR, WM_GETDLGCODE, WM_HSCROLL, WM_KEYDOWN,
+    WM_KEYUP, WM_NCCREATE, WM_NCDESTROY, WM_PASTE, WM_SETFONT, WM_SYSCHAR, WM_SYSDEADCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNDO, WM_UNICHAR, WM_USER, WNDCLASSW, WNDPROC, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_POPUP,
     WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
+
+/// `TBM_GETPOS` is `(WM_USER)` in `commctrl.h` but is not exported by windows-sys 0.61.2.
+const TBM_GETPOS_MSG: u32 = WM_USER;
+/// Checked state for `BM_SETCHECK`/`BM_GETCHECK` (`BST_CHECKED` is not in windows-sys).
+const CHECKBOX_CHECKED: usize = 1;
 
 const ID_INTERVAL: i32 = 100;
 const ID_MOVE_X: i32 = 101;
@@ -39,17 +49,22 @@ const ID_MOVE_Y: i32 = 102;
 const ID_ERROR: i32 = 103;
 const ID_HOTKEY: i32 = 104;
 const ID_HOTKEY_CLEAR: i32 = 105;
+const ID_TOAST_ENABLED: i32 = 106;
+const ID_TOAST_ALPHA: i32 = 107;
+const ID_PREVIEW: i32 = 108;
 const ID_LBL_INTERVAL: i32 = 110;
 const ID_LBL_MOVE_X: i32 = 111;
 const ID_LBL_MOVE_Y: i32 = 112;
 const ID_LBL_HOTKEY: i32 = 113;
 const ID_LBL_HOTKEY_HINT: i32 = 114;
+const ID_LBL_TOAST_ALPHA: i32 = 115;
+const ID_LBL_TOAST_ALPHA_VALUE: i32 = 116;
 const ID_SAVE: i32 = IDOK;
 const ID_CANCEL: i32 = IDCANCEL;
 const SETTINGS_CLASS: &str = "JigglerSettingsDialog";
 const SETTINGS_TITLE: &str = "Jiggler Settings";
 const DIALOG_WIDTH: i32 = 500;
-const DIALOG_HEIGHT: i32 = 340;
+const DIALOG_HEIGHT: i32 = 432;
 
 thread_local! {
     static SETTINGS_HWND: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
@@ -206,6 +221,8 @@ pub(crate) fn open(
     unsafe { SetForegroundWindow(hwnd) };
 
     let result = run_modal_loop(hwnd);
+    // Dismiss any preview toast on every modal exit path (Save, Cancel, Esc, WM_QUIT).
+    crate::toast::close();
     forget_settings_window(hwnd);
     result?;
     Ok(session.result)
@@ -370,9 +387,75 @@ fn build_controls(hwnd: HWND, config: &Config) -> Result<(), String> {
         hwnd,
         ControlSpec::button("Clear", 390, 172, ID_HOTKEY_CLEAR),
     )?;
-    create_control(hwnd, ControlSpec::label("", 20, 205, 460, 40, ID_ERROR))?;
-    create_control(hwnd, ControlSpec::button("Save", 290, 265, ID_SAVE))?;
-    create_control(hwnd, ControlSpec::button("Cancel", 390, 265, ID_CANCEL))?;
+    let toast_checkbox = create_control(
+        hwnd,
+        ControlSpec {
+            class: "BUTTON",
+            text: "Show toast notification on ON/OFF",
+            style: WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            x: 20,
+            y: 204,
+            width: 360,
+            height: 24,
+            id: ID_TOAST_ENABLED,
+        },
+    )?;
+    // `BST_CHECKED` = 1, `BST_UNCHECKED` = 0; apply the config state explicitly.
+    let initial_check = if config.toast_enabled {
+        CHECKBOX_CHECKED
+    } else {
+        0
+    };
+    unsafe { SendMessageW(toast_checkbox, BM_SETCHECK, initial_check, 0) };
+    create_control(
+        hwnd,
+        ControlSpec::label(
+            "Toast alpha (20-255):",
+            20,
+            242,
+            150,
+            24,
+            ID_LBL_TOAST_ALPHA,
+        ),
+    )?;
+    ensure_trackbar_class()?;
+    let trackbar = create_control(
+        hwnd,
+        ControlSpec {
+            class: "msctls_trackbar32",
+            text: "",
+            style: WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS,
+            x: 180,
+            y: 238,
+            width: 170,
+            height: 32,
+            id: ID_TOAST_ALPHA,
+        },
+    )?;
+    // Configure range and step sizes before setting the initial thumb position.
+    unsafe {
+        SendMessageW(trackbar, TBM_SETRANGEMIN, 1, 20);
+        SendMessageW(trackbar, TBM_SETRANGEMAX, 1, 255);
+        SendMessageW(trackbar, TBM_SETLINESIZE, 5, 0);
+        SendMessageW(trackbar, TBM_SETPAGESIZE, 16, 0);
+        SendMessageW(trackbar, TBM_SETTICFREQ, 25, 0);
+        SendMessageW(trackbar, TBM_SETPOS, 1, config.toast_alpha as isize);
+    }
+    create_control(
+        hwnd,
+        ControlSpec::label(
+            &config.toast_alpha.to_string(),
+            360,
+            242,
+            28,
+            24,
+            ID_LBL_TOAST_ALPHA_VALUE,
+        ),
+    )?;
+    create_control(hwnd, ControlSpec::button("Preview", 390, 240, ID_PREVIEW))?;
+    create_control(hwnd, ControlSpec::label("", 20, 286, 460, 36, ID_ERROR))?;
+    create_control(hwnd, ControlSpec::button("Save", 290, 346, ID_SAVE))?;
+    create_control(hwnd, ControlSpec::button("Cancel", 390, 346, ID_CANCEL))?;
 
     let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     for id in [
@@ -381,11 +464,15 @@ fn build_controls(hwnd: HWND, config: &Config) -> Result<(), String> {
         ID_LBL_MOVE_Y,
         ID_LBL_HOTKEY,
         ID_LBL_HOTKEY_HINT,
+        ID_TOAST_ENABLED,
+        ID_LBL_TOAST_ALPHA,
+        ID_LBL_TOAST_ALPHA_VALUE,
         ID_INTERVAL,
         ID_MOVE_X,
         ID_MOVE_Y,
         ID_HOTKEY,
         ID_HOTKEY_CLEAR,
+        ID_PREVIEW,
         ID_ERROR,
         ID_SAVE,
         ID_CANCEL,
@@ -403,6 +490,25 @@ fn build_controls(hwnd: HWND, config: &Config) -> Result<(), String> {
         }
     }
     unsafe { SendMessageW(hwnd, DM_SETDEFID, ID_SAVE as usize, 0) };
+    Ok(())
+}
+
+/// Register the common-control bar classes so `msctls_trackbar32` can be created.
+///
+/// `InitCommonControlsEx` is idempotent for an already-registered class, so calling
+/// it once per `build_controls` covers both production and hidden test dialogs.
+fn ensure_trackbar_class() -> Result<(), String> {
+    let size = u32::try_from(std::mem::size_of::<INITCOMMONCONTROLSEX>()).unwrap_or(8);
+    let controls = INITCOMMONCONTROLSEX {
+        dwSize: size,
+        dwICC: ICC_BAR_CLASSES,
+    };
+    if unsafe { InitCommonControlsEx(&controls) } == 0 {
+        return Err(format!(
+            "Could not initialize trackbar common controls (Windows error {})",
+            unsafe { GetLastError() }
+        ));
+    }
     Ok(())
 }
 
@@ -727,6 +833,13 @@ unsafe extern "system" fn dialog_proc(
                 set_error_text(hwnd, "");
                 return 0;
             }
+            if id == ID_PREVIEW {
+                // Handled before `session_mut` so preview never borrows the session
+                // (re-entrant paints/messages cannot cause a double borrow). The
+                // dialog always stays open on Preview.
+                preview_alpha(hwnd);
+                return 0;
+            }
             let Some(session) = session_mut(hwnd) else {
                 return DefWindowProcW(hwnd, message, wparam, lparam);
             };
@@ -744,6 +857,20 @@ unsafe extern "system" fn dialog_proc(
             }
             0
         }
+        WM_HSCROLL => {
+            // Trackbar position changes come from the thumb control; live-update
+            // the numeric label and preview toast without borrowing the session.
+            let trackbar = GetDlgItem(hwnd, ID_TOAST_ALPHA);
+            if !trackbar.is_null() && lparam as HWND == trackbar {
+                set_control_text(
+                    GetDlgItem(hwnd, ID_LBL_TOAST_ALPHA_VALUE),
+                    &alpha_label_text(trackbar_alpha(hwnd)),
+                );
+                preview_alpha(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         WM_CLOSE => {
             DestroyWindow(hwnd);
             0
@@ -757,6 +884,9 @@ unsafe extern "system" fn dialog_proc(
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_NCDESTROY => {
+            // Dismiss any preview toast even on abnormal/close-button/test teardown
+            // paths that bypass `open`'s modal epilogue. `close()` is idempotent.
+            crate::toast::close();
             // Clear the borrowed pointer and thread-local handle before the window disappears.
             forget_settings_window(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -784,8 +914,22 @@ fn save_draft(hwnd: HWND, session: &mut SettingsSession<'_>) -> bool {
         Ok(value) => value,
         Err(error) => return show_dialog_error(hwnd, session, &error),
     };
+    let toast_checkbox = unsafe { GetDlgItem(hwnd, ID_TOAST_ENABLED) };
+    if toast_checkbox.is_null() {
+        return show_dialog_error(hwnd, session, "Could not read a Settings field.");
+    }
+    let toast_enabled =
+        unsafe { SendMessageW(toast_checkbox, BM_GETCHECK, 0, 0) } == CHECKBOX_CHECKED as isize;
+    let toast_alpha = trackbar_alpha(hwnd);
 
-    let config = match parse_draft(&interval, &horizontal, &vertical, &hotkey) {
+    let config = match parse_draft(
+        &interval,
+        &horizontal,
+        &vertical,
+        &hotkey,
+        toast_enabled,
+        toast_alpha,
+    ) {
         Ok(config) => config,
         Err(error) => return show_dialog_error(hwnd, session, &error),
     };
@@ -794,14 +938,39 @@ fn save_draft(hwnd: HWND, session: &mut SettingsSession<'_>) -> bool {
     }
 
     session.diagnostics.info(format!(
-        "Settings saved: interval_ms={}, move_x={}, move_y={}, hotkey={}",
+        "Settings saved: interval_ms={}, move_x={}, move_y={}, hotkey={}, toast_enabled={}, toast_alpha={}",
         config.interval_ms,
         config.move_x,
         config.move_y,
-        config.hotkey.format()
+        config.hotkey.format(),
+        config.toast_enabled,
+        config.toast_alpha
     ));
     session.result = Some(config);
     true
+}
+
+/// Read the toast alpha trackbar thumb position, clamped to `20..=255`.
+///
+/// Falls back to the default alpha when the control is missing so a partially
+/// torn-down dialog cannot read garbage.
+fn trackbar_alpha(hwnd: HWND) -> i32 {
+    let trackbar = unsafe { GetDlgItem(hwnd, ID_TOAST_ALPHA) };
+    if trackbar.is_null() {
+        return Config::default().toast_alpha;
+    }
+    let position = unsafe { SendMessageW(trackbar, TBM_GETPOS_MSG, 0, 0) } as i32;
+    position.clamp(20, 255)
+}
+
+/// Format the numeric alpha label beside the slider.
+fn alpha_label_text(alpha: i32) -> String {
+    alpha.to_string()
+}
+
+/// Show a temporary ON-style toast at the slider's current alpha.
+fn preview_alpha(hwnd: HWND) {
+    crate::toast::show_preview(u8::try_from(trackbar_alpha(hwnd)).unwrap_or(178));
 }
 
 /// Display and log a recoverable dialog error without discarding user input.
@@ -855,7 +1024,7 @@ unsafe fn session_mut(hwnd: HWND) -> Option<&'static mut SettingsSession<'static
     }
 }
 
-/// Parse and validate the four editable fields before any disk write.
+/// Parse and validate the six editable fields before any disk write.
 ///
 /// Keeping this separate from the window procedure gives the dialog and tests
 /// exactly the same validation rules as persisted configuration.
@@ -864,6 +1033,8 @@ pub(crate) fn parse_draft(
     horizontal: &str,
     vertical: &str,
     hotkey: &str,
+    toast_enabled: bool,
+    toast_alpha: i32,
 ) -> Result<Config, String> {
     let interval_ms = interval
         .trim()
@@ -886,6 +1057,8 @@ pub(crate) fn parse_draft(
         move_x,
         move_y,
         hotkey,
+        toast_enabled,
+        toast_alpha,
     };
     config.validate()?;
     Ok(config)
@@ -1181,32 +1354,54 @@ mod tests {
     #[test]
     fn parses_valid_draft() {
         assert_eq!(
-            parse_draft("1000", "2", "3", "Ctrl+Alt+J").unwrap(),
+            parse_draft("1000", "2", "3", "Ctrl+Alt+J", true, 178).unwrap(),
             Config {
                 interval_ms: 1_000,
                 move_x: 2,
                 move_y: 3,
                 hotkey: Hotkey::default(),
+                toast_enabled: true,
+                toast_alpha: 178,
             }
         );
+    }
+
+    /// Toast checkbox and alpha draft values carry into the validated Config.
+    #[test]
+    fn draft_carries_custom_toast_fields() {
+        let config = parse_draft("1000", "2", "3", "Ctrl+Alt+J", false, 90).unwrap();
+        assert!(!config.toast_enabled);
+        assert_eq!(config.toast_alpha, 90);
+    }
+
+    /// Out-of-range toast alpha is rejected by shared `Config::validate`.
+    #[test]
+    fn draft_rejects_out_of_range_toast_alpha() {
+        for alpha in [19, 256] {
+            let error = parse_draft("1000", "2", "3", "Ctrl+Alt+J", true, alpha).unwrap_err();
+            assert_eq!(error, "Toast alpha must be between 20 and 255.");
+        }
+        for alpha in [20, 255] {
+            assert!(parse_draft("1000", "2", "3", "Ctrl+Alt+J", true, alpha).is_ok());
+        }
     }
 
     /// Empty and nonnumeric fields stay in the dialog with field-specific errors.
     #[test]
     fn rejects_malformed_draft_fields() {
-        assert!(parse_draft("", "2", "3", "Ctrl+Alt+J")
+        assert!(parse_draft("", "2", "3", "Ctrl+Alt+J", true, 178)
             .unwrap_err()
             .contains("Interval"));
-        assert!(parse_draft("1000", "x", "3", "Ctrl+Alt+J")
+        assert!(parse_draft("1000", "x", "3", "Ctrl+Alt+J", true, 178)
             .unwrap_err()
             .contains("Horizontal"));
-        assert!(parse_draft("1000", "2", "1.5", "Ctrl+Alt+J")
+        assert!(parse_draft("1000", "2", "1.5", "Ctrl+Alt+J", true, 178)
             .unwrap_err()
             .contains("Vertical"));
-        assert!(parse_draft("1000", "2", "3", "J")
+        assert!(parse_draft("1000", "2", "3", "J", true, 178)
             .unwrap_err()
             .contains("Shortcut"));
-        assert!(parse_draft("1000", "2", "3", "Ctrl+Foo")
+        assert!(parse_draft("1000", "2", "3", "Ctrl+Foo", true, 178)
             .unwrap_err()
             .contains("Shortcut"));
     }
@@ -1214,7 +1409,7 @@ mod tests {
     /// An empty shortcut field is the explicit disabled state, not an error.
     #[test]
     fn empty_draft_hotkey_is_disabled() {
-        let config = parse_draft("1000", "2", "3", "").unwrap();
+        let config = parse_draft("1000", "2", "3", "", true, 178).unwrap();
         assert_eq!(config.hotkey, Hotkey::Disabled);
         assert_eq!(config.hotkey.registration(), None);
     }
@@ -1222,11 +1417,11 @@ mod tests {
     /// Boundary and cross-field validation is shared with persisted configuration.
     #[test]
     fn rejects_out_of_range_and_no_op_drafts() {
-        assert!(parse_draft("99", "2", "3", "Ctrl+Alt+J").is_err());
-        assert!(parse_draft("300001", "2", "3", "Ctrl+Alt+J").is_err());
-        assert!(parse_draft("1000", "101", "3", "Ctrl+Alt+J").is_err());
-        assert!(parse_draft("1000", "0", "0", "Ctrl+Alt+J").is_err());
-        assert!(parse_draft("100", "0", "100", "Ctrl+Alt+J").is_ok());
+        assert!(parse_draft("99", "2", "3", "Ctrl+Alt+J", true, 178).is_err());
+        assert!(parse_draft("300001", "2", "3", "Ctrl+Alt+J", true, 178).is_err());
+        assert!(parse_draft("1000", "101", "3", "Ctrl+Alt+J", true, 178).is_err());
+        assert!(parse_draft("1000", "0", "0", "Ctrl+Alt+J", true, 178).is_err());
+        assert!(parse_draft("100", "0", "100", "Ctrl+Alt+J", true, 178).is_ok());
     }
 
     /// Run `test` against a hidden dialog that has real controls.
@@ -1234,6 +1429,66 @@ mod tests {
     /// The session stays on this stack frame so the dialog's `GWLP_USERDATA`
     /// pointer can never dangle while the window is still alive.
     fn with_dialog_controls(test: impl FnOnce(HWND)) {
+        with_dialog_controls_for(Config::default(), test);
+    }
+
+    /// Same hidden control harness with an explicit starting configuration.
+    fn with_dialog_controls_for(config: Config, test: impl FnOnce(HWND)) {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let diagnostics = Diagnostics::new(&directory.path().join("jiggler.log"));
+        let mut session = SettingsSession {
+            config,
+            path: &path,
+            diagnostics: &diagnostics,
+            result: None,
+        };
+        let window = TestWindow(create_hidden_dialog(&mut session));
+        let hwnd = window.0;
+        build_controls(hwnd, &session.config).unwrap();
+        test(hwnd);
+    }
+
+    /// Toast controls initialize from `Config` with the pinned trackbar range.
+    ///
+    /// Never sends `WM_HSCROLL` or clicks Preview here: those paths open real
+    /// toast windows on the developer's desktop.
+    #[test]
+    fn toast_controls_initialize_from_config() {
+        use windows_sys::Win32::UI::Controls::{TBM_GETRANGEMAX, TBM_GETRANGEMIN};
+
+        for enabled in [true, false] {
+            let config = Config {
+                toast_enabled: enabled,
+                ..Config::default()
+            };
+            with_dialog_controls_for(config, |hwnd| {
+                let checkbox = unsafe { GetDlgItem(hwnd, ID_TOAST_ENABLED) };
+                assert!(!checkbox.is_null());
+                let checked = unsafe { SendMessageW(checkbox, BM_GETCHECK, 0, 0) } == 1;
+                assert_eq!(
+                    checked, enabled,
+                    "checkbox must reflect config.toast_enabled"
+                );
+
+                let trackbar = unsafe { GetDlgItem(hwnd, ID_TOAST_ALPHA) };
+                assert!(!trackbar.is_null());
+                assert_eq!(unsafe { SendMessageW(trackbar, TBM_GETRANGEMIN, 0, 0) }, 20);
+                assert_eq!(
+                    unsafe { SendMessageW(trackbar, TBM_GETRANGEMAX, 0, 0) },
+                    255
+                );
+                assert_eq!(unsafe { SendMessageW(trackbar, TBM_GETPOS_MSG, 0, 0) }, 178);
+                assert_eq!(trackbar_alpha(hwnd), 178);
+                assert_eq!(control_text(hwnd, ID_LBL_TOAST_ALPHA_VALUE).unwrap(), "178");
+                assert!(!unsafe { GetDlgItem(hwnd, ID_PREVIEW) }.is_null());
+            });
+        }
+    }
+
+    /// Trackbar position reader clamps and falls back safely on non-trackbar windows.
+    #[test]
+    fn trackbar_alpha_falls_back_without_control() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("config.toml");
         let diagnostics = Diagnostics::new(&directory.path().join("jiggler.log"));
@@ -1244,9 +1499,8 @@ mod tests {
             result: None,
         };
         let window = TestWindow(create_hidden_dialog(&mut session));
-        let hwnd = window.0;
-        build_controls(hwnd, &session.config).unwrap();
-        test(hwnd);
+        assert_eq!(trackbar_alpha(window.0), Config::default().toast_alpha);
+        assert_eq!(alpha_label_text(90), "90");
     }
 
     /// A recorded combination replaces the field text and clears the inline error.
@@ -1394,6 +1648,7 @@ mod tests {
                 (ID_LBL_MOVE_Y, ID_MOVE_Y),
                 (ID_LBL_HOTKEY, ID_HOTKEY),
                 (ID_LBL_HOTKEY_HINT, ID_HOTKEY_CLEAR),
+                (ID_LBL_TOAST_ALPHA, ID_TOAST_ALPHA),
             ] {
                 let label = unsafe { GetDlgItem(hwnd, label_id) };
                 let field = unsafe { GetDlgItem(hwnd, field_id) };

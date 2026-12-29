@@ -591,7 +591,8 @@ Usage:\n\
   jiggler.exe toggle          flip ON/OFF, returns new state\n\
   jiggler.exe settings get    show tray's effective config\n\
   jiggler.exe settings set    update config: --interval-ms N --move-x N --move-y N\n\
-                              --hotkey TEXT | --no-hotkey [--settings-json J | --settings-file P | --stdin]\n\
+                              --hotkey TEXT | --no-hotkey [--toast | --no-toast] [--toast-alpha N]\n\
+                              [--settings-json J | --settings-file P | --stdin]\n\
   jiggler.exe diagnostics     file/log diagnosis + live tray fields when running (--lines N, --require-running)\n\
   jiggler.exe --version       print version JSON (no tray needed)\n\
   jiggler.exe --help          show this help\n\
@@ -617,10 +618,12 @@ Exit codes: 0 ok · 1 internal · 2 usage · 3 tray-not-running · 4 validation 
             Show the tray's effective config (tray truth, not a file re-read).\n"
             .to_owned(),
         Some("settings set") => "jiggler.exe settings set [--interval-ms N] [--move-x N] [--move-y N] \
-            [--hotkey TEXT | --no-hotkey] [--settings-json J | --settings-file P | --stdin] \
+            [--hotkey TEXT | --no-hotkey] [--toast | --no-toast] [--toast-alpha N] \
+            [--settings-json J | --settings-file P | --stdin] \
             [--dry-run] [--json|--human] [--timeout-ms N]\n\
             Partial update merged onto the tray's current config, validated whole, \
-            persisted, then applied. Flags win over a JSON patch. At least one field is required.\n"
+            persisted, then applied. Flags win over a JSON patch. At least one field is required. \
+            --toast/--no-toast toggle ON/OFF toast notifications; --toast-alpha N sets toast opacity (20-255, default 178).\n"
             .to_owned(),
         Some("diagnostics") => "jiggler.exe diagnostics [--lines N] [--require-running] [--json|--human] [--timeout-ms N]\n\
             Offline config/log diagnosis merged with live tray fields when reachable. \
@@ -639,6 +642,7 @@ mod tests {
     use crate::cli_parse::*;
     use crate::cli_render::*;
     use crate::hotkey::Hotkey;
+    use crate::ipc::SettingsPatch;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
@@ -876,6 +880,75 @@ mod tests {
         assert_eq!(err(&["settings", "set", "--move-x", "1.5"]).exit_code(), 2);
     }
 
+    /// Toast CLI flags parse, conflict cleanly, and defer range checks to server.
+    #[test]
+    fn toast_settings_flags_parse_and_validate() {
+        match ok(&["settings", "set", "--toast"]) {
+            ParsedCommand::SettingsSet { flags, .. } => {
+                assert_eq!(flags.toast_enabled, Some(true));
+                assert_eq!(flags.toast_alpha, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match ok(&["settings", "set", "--no-toast", "--toast-alpha", "120"]) {
+            ParsedCommand::SettingsSet { flags, .. } => {
+                assert_eq!(flags.toast_enabled, Some(false));
+                assert_eq!(flags.toast_alpha, Some(120));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match ok(&["settings", "set", "--toast-alpha=120"]) {
+            ParsedCommand::SettingsSet { flags, .. } => {
+                assert_eq!(flags.toast_alpha, Some(120));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Out-of-range alpha is NOT checked client-side: server returns exit 4 validation_error.
+        match ok(&["settings", "set", "--toast-alpha", "500"]) {
+            ParsedCommand::SettingsSet { flags, .. } => {
+                assert_eq!(flags.toast_alpha, Some(500));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let conflict = err(&["settings", "set", "--toast", "--no-toast"]);
+        assert_eq!(conflict.code, "usage_error");
+        assert_eq!(conflict.exit_code(), 2);
+        assert_eq!(
+            conflict.message,
+            "Flags --toast and --no-toast are mutually exclusive."
+        );
+
+        let bad = err(&["settings", "set", "--toast-alpha", "abc"]);
+        assert_eq!(bad.code, "usage_error");
+        assert_eq!(bad.exit_code(), 2);
+        assert_eq!(bad.details["field"], Json::from("toast_alpha"));
+        assert_eq!(bad.details["token"], Json::from("abc"));
+
+        for flag in ["--toast", "--no-toast"] {
+            let valued = err(&["settings", "set", &format!("{flag}=true")]);
+            assert_eq!(valued.code, "usage_error");
+            assert_eq!(valued.exit_code(), 2);
+        }
+
+        let merged = resolve_patch(
+            &SettingsPatch {
+                toast_alpha: Some(200),
+                ..SettingsPatch::default()
+            },
+            &Some(PatchSource::Inline(
+                r#"{"toast_enabled":false,"toast_alpha":90}"#.to_owned(),
+            )),
+            &mut std::io::Cursor::new(Vec::new()),
+            "settings set",
+            false,
+            OutputMode::Json,
+        )
+        .unwrap();
+        assert_eq!(merged.toast_alpha, Some(200));
+        assert_eq!(merged.toast_enabled, Some(false));
+    }
+
     /// Diagnostics lines are bounded 0..=100.
     #[test]
     fn diagnostics_lines_bounds() {
@@ -927,6 +1000,8 @@ mod tests {
                     ("move_y".to_owned(), Json::from(2)),
                     ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
                     ("hotkey_disabled".to_owned(), Json::from(false)),
+                    ("toast_enabled".to_owned(), Json::from(true)),
+                    ("toast_alpha".to_owned(), Json::from(178)),
                 ]),
             ),
             ("settings_open".to_owned(), Json::from(false)),
@@ -1005,13 +1080,15 @@ mod tests {
                         ("move_x".to_owned(), Json::from(2)),
                         ("move_y".to_owned(), Json::from(2)),
                         ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
+                        ("toast_enabled".to_owned(), Json::from(true)),
+                        ("toast_alpha".to_owned(), Json::from(178)),
                     ]),
                 ),
             ]),
         );
         assert_eq!(
             render(&status, OutputMode::Human),
-            "enabled=true interval_ms=1000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J\n"
+            "enabled=true interval_ms=1000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J toast_enabled=true toast_alpha=178\n"
         );
         let started = CliEnvelope::success(
             "start",
@@ -1051,6 +1128,8 @@ mod tests {
                         ("move_x".to_owned(), Json::from(2)),
                         ("move_y".to_owned(), Json::from(2)),
                         ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
+                        ("toast_enabled".to_owned(), Json::from(true)),
+                        ("toast_alpha".to_owned(), Json::from(178)),
                     ]),
                 ),
                 ("persisted".to_owned(), Json::from(true)),
@@ -1058,7 +1137,7 @@ mod tests {
         );
         assert_eq!(
             render(&settings, OutputMode::Human),
-            "settings: interval_ms=5000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J (saved=true)\n"
+            "settings: interval_ms=5000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J toast_enabled=true toast_alpha=178 (saved=true)\n"
         );
         let error = CliEnvelope::error(
             "status",

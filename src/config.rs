@@ -29,10 +29,14 @@ pub struct Config {
     pub move_y: i32,
     /// Global toggle shortcut; `Hotkey::Disabled` when `hotkey = ""`.
     ///
-    /// Declared last so `toml::to_string` keeps the original three lines in order.
-    /// `Hotkey` is a `Copy` enum, so `Config` keeps `Copy` and no `String` field
-    /// is introduced.
+    /// First four fields keep their original line order in `config.toml`;
+    /// newer keys are appended after `hotkey`. `Hotkey` is a `Copy` enum, so
+    /// `Config` keeps `Copy` and no `String` field is introduced.
     pub hotkey: Hotkey,
+    /// Show a toast popup on real ON/OFF transitions (default `true`).
+    pub toast_enabled: bool,
+    /// Whole-window toast alpha (`20..=255`, `178` = 70% opaque / 30% transparent).
+    pub toast_alpha: i32,
 }
 
 /// Result of a best-effort configuration load.
@@ -52,6 +56,8 @@ impl Default for Config {
             move_x: 2,
             move_y: 2,
             hotkey: Hotkey::default(),
+            toast_enabled: true,
+            toast_alpha: 178,
         }
     }
 }
@@ -74,6 +80,9 @@ impl Config {
         // Defense in depth: a `Config` built in code must not slip an unsupported
         // shortcut past `save_to`, because `parse` is bypassed in that path.
         self.hotkey.validate()?;
+        if !(20..=255).contains(&self.toast_alpha) {
+            return Err("Toast alpha must be between 20 and 255.".to_owned());
+        }
         Ok(())
     }
 }
@@ -162,9 +171,9 @@ impl Config {
     }
 }
 
-/// Encode a config in the exact four-line format the app has always written
-/// (`config.toml`): field order and spelling are byte-identical to the old
-/// `toml::to_string` output, so existing files and fixtures are untouched.
+/// Encode a config in the six-line format written to `config.toml`: the first
+/// four lines (`interval_ms`, `move_x`, `move_y`, `hotkey`) are byte-identical
+/// to the legacy format and the two toast keys are appended in stable order.
 /// The hotkey text is canonical (never contains `"` or `\`), but escapes are
 /// applied defensively anyway.
 pub(crate) fn encode_config(config: &Config) -> String {
@@ -178,27 +187,33 @@ pub(crate) fn encode_config(config: &Config) -> String {
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
     text.push_str(&format!("hotkey = \"{hotkey}\"\n"));
+    text.push_str(&format!("toast_enabled = {}\n", config.toast_enabled));
+    text.push_str(&format!("toast_alpha = {}\n", config.toast_alpha));
     text
 }
 
-/// Parse the documented four-key subset of TOML that `config.toml` uses.
+/// Parse the documented six-key subset of TOML that `config.toml` uses.
 ///
 /// Deliberately strict (design section 3.3): blank lines and `#` comments,
-/// `key = value` lines only; the four known keys only (an unknown key is a
+/// `key = value` lines only; the six known keys only (an unknown key is a
 /// parse error, unlike the old serde behavior that silently ignored typos);
 /// duplicate keys are errors; integers are bare decimal (no sign for
-/// `interval_ms`, optional `-` for axes, no floats/quotes); `hotkey` is a
-/// double-quoted string (`\"`/`\\` escapes) or a single-quoted literal
-/// string, passed through `Hotkey::parse` so its error messages (e.g.
-/// "must include ...") reach the warning verbatim. Missing keys keep the
-/// field-wise defaults, matching the old `#[serde(default)]` semantics.
-/// Trailing comments after a value are allowed.
+/// `interval_ms`, optional `+`/`-` and `_` separators for signed axes/alpha,
+/// no floats/quotes); `toast_enabled` is a bare `true` or `false` (never
+/// quoted); `hotkey` is a double-quoted string (`\"`/`\\` escapes) or a
+/// single-quoted literal string, passed through `Hotkey::parse` so its error
+/// messages (e.g. "must include ...") reach the warning verbatim. Missing
+/// keys keep the field-wise defaults from `Config::default()`, so legacy
+/// four-key files load with toast defaults. Trailing comments after a value
+/// are allowed.
 pub(crate) fn parse_config_text(text: &str) -> Result<Config, String> {
     let mut config = Config::default();
     let mut seen_interval = false;
     let mut seen_move_x = false;
     let mut seen_move_y = false;
     let mut seen_hotkey = false;
+    let mut seen_toast_enabled = false;
+    let mut seen_toast_alpha = false;
 
     for (index, raw_line) in text.lines().enumerate() {
         let line_number = index + 1;
@@ -247,6 +262,24 @@ pub(crate) fn parse_config_text(text: &str) -> Result<Config, String> {
                 // keeps the established wording (tests pin "must include").
                 config.hotkey = Hotkey::parse(&text_value)?;
             }
+            "toast_enabled" => {
+                if seen_toast_enabled {
+                    return Err(format!(
+                        "duplicate key \"toast_enabled\" on line {line_number}"
+                    ));
+                }
+                seen_toast_enabled = true;
+                config.toast_enabled = parse_bool(value, key, line_number)?;
+            }
+            "toast_alpha" => {
+                if seen_toast_alpha {
+                    return Err(format!(
+                        "duplicate key \"toast_alpha\" on line {line_number}"
+                    ));
+                }
+                seen_toast_alpha = true;
+                config.toast_alpha = parse_signed(value, key, line_number)?;
+            }
             other => {
                 return Err(format!("unknown key \"{other}\" on line {line_number}"));
             }
@@ -255,11 +288,10 @@ pub(crate) fn parse_config_text(text: &str) -> Result<Config, String> {
     Ok(config)
 }
 
-/// Strip a trailing `# comment` that begins outside any quoted string.
-/// Used only for integer values, whose texts never contain quotes; the scan
-/// is quote-aware anyway so the rule stays uniform and obvious. A `#`
-/// immediately after the digits (`1000#comment`) also starts the comment,
-/// matching TOML.
+/// Strip a trailing `# comment` that begins outside any double-quoted string.
+/// Used for bare scalar values (integers and booleans) whose texts never
+/// contain quotes; a `#` immediately after the token (`178#note`) also starts
+/// the comment, matching TOML.
 fn strip_trailing_comment(value: &str) -> &str {
     let bytes = value.as_bytes();
     let mut in_quotes = false;
@@ -314,6 +346,19 @@ fn parse_unsigned(value: &str, key: &str, line_number: usize) -> Result<u64, Str
     cleaned
         .parse::<u64>()
         .map_err(|_| format!("\"{key}\" is out of range on line {line_number}"))
+}
+
+/// Parse a bare TOML boolean (`true` or `false` only). Quoted strings, `1`/`0`,
+/// and `yes`/`no` are rejected so a type mistake never silently toggles toasts.
+fn parse_bool(value: &str, key: &str, line_number: usize) -> Result<bool, String> {
+    let value = strip_trailing_comment(value).trim();
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!(
+            "expected true or false for \"{key}\" on line {line_number}: {value}"
+        )),
+    }
 }
 
 /// Parse a bare signed decimal: optional `+`/`-`, then digit groups as

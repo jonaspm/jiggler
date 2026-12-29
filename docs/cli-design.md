@@ -68,6 +68,8 @@ Flags (any subset; absence = unchanged):
 | `--move-y <int>` | integer | `Config::validate()` (`0..=100`) |
 | `--hotkey <text>` | string, canonicalized | `Hotkey::parse()` (`src/hotkey.rs:275`) client-side early-fail + server re-check. `""` = disabled. |
 | `--no-hotkey` | boolean | Sets `Hotkey::Disabled`. Mutually exclusive with `--hotkey` → exit 2 if both. |
+| `--toast` / `--no-toast` | boolean | Sets `toast_enabled` `true`/`false` (optional). Mutually exclusive with each other → exit 2 if both. |
+| `--toast-alpha <int>` | integer | `Config::validate()` server-side (`20..=255`, exit 4 `validation_error` `details.field:"toast_alpha"`). Client checks integer syntax only (`--toast-alpha` bad int → exit 2). |
 
 JSON patch (optional, combinable):
 
@@ -78,10 +80,10 @@ JSON patch (optional, combinable):
 Patch shape (partial; unknown keys → `validation_error` listing the key):
 
 ```json
-{"interval_ms": 5000, "move_x": 1, "move_y": 3, "hotkey": "Ctrl+Shift+F5"}
+{"interval_ms": 5000, "move_x": 1, "move_y": 3, "hotkey": "Ctrl+Shift+F5", "toast_enabled": true, "toast_alpha": 178}
 ```
 
-Rules: (a) flags and JSON patch merge, **flags win** on conflict; (b) at least one field total, else `usage_error` (`empty_settings_patch`, exit 2) — a no-op `settings set` is a caller bug, not success; (c) types must match exactly (e.g. `"interval_ms":"5000"` → validation error, no coercion); (d) stdin is read **only** when `--stdin` is explicit — never otherwise (piped-but-unrequested stdin must not hang an agent); (e) `--hotkey` with empty string is a real value (disabled), distinct from absent.
+Rules: (a) flags and JSON patch merge, **flags win** on conflict; (b) at least one field total, else `usage_error` (`empty_settings_patch`, exit 2) — a no-op `settings set` is a caller bug, not success; (c) types must match exactly (e.g. `"interval_ms":"5000"` → validation error, no coercion); (d) stdin is read **only** when `--stdin` is explicit — never otherwise (piped-but-unrequested stdin must not hang an agent); (e) `--hotkey` with empty string is a real value (disabled), distinct from absent; likewise optional `--toast`/`--no-toast` set `toast_enabled` `true`/`false` (`false` is a real value, distinct from absent) and `--toast-alpha` patches `toast_alpha` (range checked server-side).
 
 ### 1.4 Agent ergonomics (hard rules)
 
@@ -202,7 +204,7 @@ Per-command `args`:
 | `status` | `{}` |
 | `start` / `stop` / `toggle` | `{"dry_run": bool}` |
 | `settings_get` | `{}` |
-| `settings_set` | `{"dry_run": bool, "patch": {"interval_ms"?:int,"move_x"?:int,"move_y"?:int,"hotkey"?:string}}` — `hotkey` canonicalized-or-empty string; absence = unchanged. |
+| `settings_set` | `{"dry_run": bool, "patch": {"interval_ms"?:int,"move_x"?:int,"move_y"?:int,"hotkey"?:string,"toast_enabled"?:bool,"toast_alpha"?:int}}` — `hotkey` canonicalized-or-empty string; absence = unchanged. |
 | `diagnostics_live` | `{"log_tail_lines": int}` (0..=100; client clamps) → returns live fields + tail lines read server-side from `Diagnostics::path()` (`src/diagnostics.rs:176`) |
 
 ### 3.3 Response
@@ -289,9 +291,9 @@ Agents branch on `code` first, exit code as coarse class. Mapping `code → exit
 One short line per command on success; errors: `error: <message>` on stderr. Examples (exact strings are implementer's, tests pin status/start/stop):
 
 ```
-enabled=true interval_ms=1000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J
+enabled=true interval_ms=1000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J toast_enabled=true toast_alpha=178
 started (already_on=false)
-settings: interval_ms=5000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J (saved=true)
+settings: interval_ms=5000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J toast_enabled=true toast_alpha=178 (saved=true)
 ```
 
 `--human` never changes exit codes or semantics. `--help` text is human regardless of `--json` (§1.2).
@@ -306,7 +308,7 @@ settings: interval_ms=5000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J (saved=true)
 {
   "running": true,
   "enabled": false,
-  "config": {"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false},
+  "config": {"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false,"toast_enabled":true,"toast_alpha":178},
   "settings_open": false,
   "hotkey_thread_running": true,
   "scheduler_running": false,
@@ -324,7 +326,7 @@ settings: interval_ms=5000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J (saved=true)
 |---|---|---|
 | `running` | IPC success implies true | CLI sets `false` only in offline diagnostics (§7) |
 | `enabled` | `App.enabled` | |
-| `config.*` | `App.config` (tray truth, not file re-read) | `hotkey` = `Hotkey::format()` canonical (`""` when disabled); `hotkey_disabled` disambiguates empty string for agents |
+| `config.*` | `App.config` (tray truth, not file re-read) | `hotkey` = `Hotkey::format()` canonical (`""` when disabled); `hotkey_disabled` disambiguates empty string for agents; `toast_enabled` (bool, default `true`) and `toast_alpha` (int `20..=255`, default `178`) follow `hotkey_disabled` |
 | `settings_open` | `App.settings_open` — will be `false` in any successful response (busy gate, §2.4) but kept for schema completeness/future queueing | |
 | `hotkey_thread_running` | `HotkeyController::is_running()` (`src/hotkey_thread.rs:245`) | `false` ⇔ registration thread died at startup (`disabled()` controller) |
 | `scheduler_running` | `JiggleScheduler::is_running()` (`src/scheduler.rs:69`) | Normally `== enabled` |
@@ -363,7 +365,7 @@ Dry-run for start/stop/toggle: server computes `target` (`toggle` → `!enabled`
 jiggler.exe status
 ```
 ```json
-{"ok":true,"schema":"jiggler.cli.v1","command":"status","dry_run":false,"data":{"running":true,"enabled":false,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false},"settings_open":false,"hotkey_thread_running":true,"scheduler_running":false,"next_deadline_ms":null,"uptime_ms":8421,"pid":9182,"version":"0.2.0","config_path":"C:\\Users\\x\\AppData\\Local\\Jiggler\\config.toml","log_path":"C:\\Users\\x\\AppData\\Local\\Jiggler\\jiggler.log","config_warning":null},"error":null}
+{"ok":true,"schema":"jiggler.cli.v1","command":"status","dry_run":false,"data":{"running":true,"enabled":false,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false,"toast_enabled":true,"toast_alpha":178},"settings_open":false,"hotkey_thread_running":true,"scheduler_running":false,"next_deadline_ms":null,"uptime_ms":8421,"pid":9182,"version":"0.2.0","config_path":"C:\\Users\\x\\AppData\\Local\\Jiggler\\config.toml","log_path":"C:\\Users\\x\\AppData\\Local\\Jiggler\\jiggler.log","config_warning":null},"error":null}
 ```
 
 ```powershell
@@ -400,7 +402,7 @@ Usage error (stderr, exit 2):
 IPC `settings_get` → `data`:
 
 ```json
-{"enabled":false,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false},"config_path":"…\\config.toml","config_warning":null}
+{"enabled":false,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false,"toast_enabled":true,"toast_alpha":178},"config_path":"…\\config.toml","config_warning":null}
 ```
 
 (Subset of §5.1 — same `config` object construction, shared helper on `App`.)
@@ -416,7 +418,7 @@ execute_settings_set(current: Config, patch, dry_run, persister, hotkey_applier,
   3. if dry_run → return Ok({config:merged, changed_fields, persisted:false, applied:false, hotkey_registered:null})
   4. persister.save(&merged, path)?  → persist_failed (exit 1)  // Config::save_to BEFORE applying — mirrors Settings invariant
      // on failure: in-memory config, scheduler, registration all untouched
-  5. changed_fields = fields where merged != current (names: interval_ms|move_x|move_y|hotkey)
+  5. changed_fields = fields where merged != current (names: interval_ms|move_x|move_y|hotkey|toast_enabled|toast_alpha, in that order)
   6. (caller) self.config = merged; self.scheduler.set_config(merged)
   7. hotkey_applier.apply(merged.hotkey)  → Ok: hotkey_registered=true
                                           → Err(e): partial failure, §6.3 (log WARN, NO message box)
@@ -438,7 +440,7 @@ Notes:
 
 ```json
 {"ok":false,"schema":"jiggler.cli.v1","command":"settings_set","dry_run":false,
- "data":{"config":{"interval_ms":5000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+X","hotkey_disabled":false},
+ "data":{"config":{"interval_ms":5000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+X","hotkey_disabled":false,"toast_enabled":true,"toast_alpha":178},
          "changed_fields":["interval_ms","hotkey"],"persisted":true,"applied":true,"hotkey_registered":false},
  "error":{"code":"hotkey_registration_failed","message":"The Ctrl+Alt+X shortcut is already used by another application.","details":{"hotkey_error":"The Ctrl+Alt+X shortcut is already used by another application.","config_persisted_path":"…\\config.toml"}}}
 ```
@@ -480,7 +482,7 @@ Live (IPC `diagnostics_live`, §3.2 → `tray` object):
 
 Example (tray down):
 ```json
-{"ok":true,"schema":"jiggler.cli.v1","command":"diagnostics","dry_run":false,"data":{"version":"0.2.0","tray":{"running":false},"file":{"config_path":"C:\\Users\\x\\AppData\\Local\\Jiggler\\config.toml","config_exists":true,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J"}, "config_valid":false,"config_warning":"Configuration is corrupt: …","config_source":"default_invalid","log_path":"…\\jiggler.log","log_exists":true,"log_tail":["1712… INFO Jiggler started; jiggling is OFF"]}},"error":null}
+{"ok":true,"schema":"jiggler.cli.v1","command":"diagnostics","dry_run":false,"data":{"version":"0.2.0","tray":{"running":false},"file":{"config_path":"C:\\Users\\x\\AppData\\Local\\Jiggler\\config.toml","config_exists":true,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false,"toast_enabled":true,"toast_alpha":178}, "config_valid":false,"config_warning":"Configuration is corrupt: …","config_source":"default_invalid","log_path":"…\\jiggler.log","log_exists":true,"log_tail":["1712… INFO Jiggler started; jiggling is OFF"]}},"error":null}
 ```
 
 ---
@@ -526,7 +528,7 @@ Parser contract (`cli::parse_args(args: &[OsString]) -> Result<ParsedCommand, Cl
 
 - Operates on `args_os`; tokens needing `&str` use `to_str()` → `invalid_argument_encoding` (exit 2) on `None`, except path-valued flags (`--settings-file`) which keep `OsString`/`PathBuf`.
 - `--help`/`-h` detection: scan the command's tokens first; `--help` anywhere (even with other invalid flags?) — specified order: if first token is a known command and any later token is `--help`/`-h`, return `Help{topic}` ignoring other tokens. `jiggler --help`, `jiggler help`, `jiggler help <cmd>`, `jiggler <cmd> --help` all → help, exit 0. `jiggler help bogus` → exit 2 `unknown_command` (help for nonexistent topic is a usage error). This keeps `--help` reliable for agents probing.
-- `ParsedCommand` enum: `Gui` (unreachable from parser — main handles len==1), `Help{topic:Option<String>}`, `Version{output}`, `Status{output,timeout_ms}`, `SetEnabled{action:Start|Stop|Toggle,output,dry_run,timeout_ms}`, `SettingsGet{…}`, `SettingsSet{output,patch:SettingsPatch,dry_run,source:Flags|Inline(String)|File(PathBuf)|Stdin,timeout_ms}`, `Diagnostics{output,lines,require_running,timeout_ms}`. `SettingsPatch { interval_ms:Option<u64>, move_x:Option<i32>, move_y:Option<i32>, hotkey:Option<Hotkey> }` — hotkey parsed at parse-time via `Hotkey::parse` (error → exit 4 `validation_error` immediately, `details.field:"hotkey"`; this is the one validation done client-side because parse is context-free).
+- `ParsedCommand` enum: `Gui` (unreachable from parser — main handles len==1), `Help{topic:Option<String>}`, `Version{output}`, `Status{output,timeout_ms}`, `SetEnabled{action:Start|Stop|Toggle,output,dry_run,timeout_ms}`, `SettingsGet{…}`, `SettingsSet{output,patch:SettingsPatch,dry_run,source:Flags|Inline(String)|File(PathBuf)|Stdin,timeout_ms}`, `Diagnostics{output,lines,require_running,timeout_ms}`. `SettingsPatch { interval_ms:Option<u64>, move_x:Option<i32>, move_y:Option<i32>, hotkey:Option<Hotkey>, toast_enabled:Option<bool>, toast_alpha:Option<i32> }` — hotkey parsed at parse-time via `Hotkey::parse` (error → exit 4 `validation_error` immediately, `details.field:"hotkey"`; this is the one validation done client-side besides integer syntax because the rest of validation is context-free; `toast_alpha` range is validated server-side).
 - `--flag=value` split on first `=`; value flags missing value (`--interval-ms` last token) → exit 2. `--hotkey=` (empty after `=`) is a present empty value.
 - JSON patch sources resolved in `run_cli` (IO step), merged under flags (§1.3); malformed JSON patch → exit 4 `validation_error` (`details.source:"settings_json"|"settings_file"|"stdin"`); unreadable `--settings-file` → exit 4? No — file-not-found is caller error: exit 2 `usage_error` with `details.path`. Stdin oversize (>64 KiB) → exit 4 `validation_error` (`message_size_exceeded` in details; keep `code:"validation_error"`).
 
@@ -663,7 +665,8 @@ jiggler.exe stop            turn jiggling OFF (idempotent)
 jiggler.exe toggle          flip ON/OFF, returns new state
 jiggler.exe settings get    show tray's effective config
 jiggler.exe settings set    update config: --interval-ms N --move-x N --move-y N
-                            --hotkey TEXT | --no-hotkey [--settings-json J | --settings-file P | --stdin]
+                            --hotkey TEXT | --no-hotkey [--toast | --no-toast] [--toast-alpha N]
+                             [--settings-json J | --settings-file P | --stdin]
 jiggler.exe diagnostics     file/log diagnosis + live tray fields when running (--lines N, --require-running)
 jiggler.exe --version       print version JSON (no tray needed)
 
@@ -675,4 +678,4 @@ Exit codes: 0 ok · 1 internal · 2 usage · 3 tray-not-running · 4 validation 
 
 ## Errata — resource untangle (2026-12)
 
-Deliberate, PM-approved change recording: nested-object key order now follows this document's spec order (insertion order — e.g. `config` objects emit `interval_ms, move_x, move_y, hotkey, hotkey_disabled`) instead of the de facto byte order produced by serde_json's BTree-sorted `Map` at HEAD (`a7333dc`). Top-level envelope field order and all wire/command fields are unchanged; JSON objects are unordered by definition, and consumers must branch on `code`/keys, never on nested byte order. No other schema, exit-code, or semantics errata: wire shapes, envelope fixtures, and partial-failure behavior remain as specified above.
+Deliberate, PM-approved change recording: nested-object key order now follows this document's spec order (insertion order — e.g. `config` objects emit `interval_ms, move_x, move_y, hotkey, hotkey_disabled, toast_enabled, toast_alpha` — additive toast keys were appended at the end so pre-existing relative order stayed unchanged) instead of the de facto byte order produced by serde_json's BTree-sorted `Map` at HEAD (`a7333dc`). Top-level envelope field order and all wire/command fields are unchanged; JSON objects are unordered by definition, and consumers must branch on `code`/keys, never on nested byte order. No other schema, exit-code, or semantics errata: wire shapes, envelope fixtures, and partial-failure behavior remain as specified above.

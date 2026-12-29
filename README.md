@@ -89,7 +89,7 @@ Only one instance runs per interactive Windows session. A second launch exits si
 
 ## Settings
 
-**Settings...** opens a small native dialog with four fields:
+**Settings...** opens a small native dialog with these fields:
 
 | Field | Valid range | Default |
 | --- | --- | --- |
@@ -97,12 +97,16 @@ Only one instance runs per interactive Windows session. A second launch exits si
 | Horizontal movement (pixels) | `0..=100` | `2` |
 | Vertical movement (pixels) | `0..=100` | `2` |
 | Shortcut | Ctrl, Alt, Shift or Win plus one key, or empty to disable | `Ctrl+Alt+J` |
+| Show toast notification on ON/OFF | On or off | On |
+| Toast alpha | `20..=255` (slider and Preview button) | `178` (70% opaque / 30% transparent) |
 
 Both movement axes cannot be zero. Invalid input remains in the dialog with an inline error. **Save** validates and persists the values before applying them. **Cancel** changes nothing.
 
 The **Shortcut** field is press-to-capture: focus it and press the combination you want. **Clear** empties the field and disables the shortcut. Modifier-only presses record nothing, and a key pressed without a modifier is rejected with an inline error. `Tab`, `Enter`, and `Escape` are handled by the dialog for navigation and are passed through rather than captured, so the dialog can always be left from the keyboard. The shortcut is inactive while the dialog is open, and no press made during the dialog is queued to fire after Save or Cancel.
 
 Jiggling pauses while the dialog is open. If it was ON beforehand, either Save or Cancel resumes it with an immediate pulse.
+
+The toast checkbox controls the ON/OFF confirmation card; moving the toast alpha slider shows a live preview and updates the numeric label, and **Preview** shows the card at the current alpha without saving or closing the dialog. The toast is a custom always-on-top window, not a shell tray balloon, so Windows Do Not Disturb (Focus Assist) does not suppress it. Any preview still visible is dismissed when the dialog closes.
 
 Settings are stored at:
 
@@ -117,9 +121,11 @@ interval_ms = 1000
 move_x = 2
 move_y = 2
 hotkey = "Ctrl+Alt+J"
+toast_enabled = true
+toast_alpha = 178
 ```
 
-A missing file uses defaults silently. Invalid or corrupt configuration is **not overwritten**: Jiggler preserves the original file, shows a warning, and uses defaults for that launch. Saving valid settings atomically replaces the file. The file format is a strict four-key subset (`interval_ms`, `move_x`, `move_y`, `hotkey`, with `#` comments allowed). Common TOML spellings still load (underscore digit separators like `1_000`, a leading `+` on integers, `#` comments with or without a preceding space). Forms that are **no longer accepted** (treated as corrupt: warning + defaults, file preserved): unknown or duplicated keys (previously silently ignored), `[section]` headers, a leading byte-order mark, floats, and quoted numbers.
+A missing file uses defaults silently. Invalid or corrupt configuration is **not overwritten**: Jiggler preserves the original file, shows a warning, and uses defaults for that launch. Saving valid settings atomically replaces the file. The file format is a strict six-key subset (`interval_ms`, `move_x`, `move_y`, `hotkey`, `toast_enabled`, `toast_alpha`, with `#` comments allowed). Legacy files missing the toast keys load with their defaults: `toast_enabled = true` (show a toast on real ON/OFF transitions) and `toast_alpha = 178` (range `20..=255`, where `178` is 70% opaque / 30% transparent). Common TOML spellings still load (underscore digit separators like `1_000`, a leading `+` on integers, `#` comments with or without a preceding space). Forms that are **no longer accepted** (treated as corrupt: warning + defaults, file preserved): unknown or duplicated keys (previously silently ignored), `[section]` headers, a leading byte-order mark, floats, and quoted numbers.
 
 ## About
 
@@ -151,7 +157,7 @@ After installing with `install.ps1`, the install directory is on your per-user P
 | `jiggler.exe stop` | Turn jiggling OFF (idempotent; never quits the tray) |
 | `jiggler.exe toggle` | Flip ON/OFF; returns the resulting state |
 | `jiggler.exe settings get` | The tray's effective config |
-| `jiggler.exe settings set [--interval-ms N] [--move-x N] [--move-y N] [--hotkey TEXT \| --no-hotkey] [--settings-json J \| --settings-file P \| --stdin] [--dry-run]` | Partial update merged onto the tray's current config, validated, persisted, then applied |
+| `jiggler.exe settings set [--interval-ms N] [--move-x N] [--move-y N] [--hotkey TEXT \| --no-hotkey] [--toast \| --no-toast] [--toast-alpha N] [--settings-json J \| --settings-file P \| --stdin] [--dry-run]` | Partial update merged onto the tray's current config, validated, persisted, then applied |
 | `jiggler.exe diagnostics [--lines N] [--require-running]` | Offline config/log diagnosis merged with live tray fields when reachable |
 | `jiggler.exe --version` | Print version JSON (no tray needed) |
 | `jiggler.exe --help` / `jiggler.exe <cmd> --help` | Human usage text |
@@ -161,7 +167,7 @@ After installing with `install.ps1`, the install directory is on your per-user P
 Output is JSON-first: exactly one compact `jiggler.cli.v1` envelope. Success goes to **stdout**; errors go to **stderr** with stdout left empty:
 
 ```json
-{"ok":true,"schema":"jiggler.cli.v1","command":"status","dry_run":false,"data":{"running":true,"enabled":false,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false}},"error":null}
+{"ok":true,"schema":"jiggler.cli.v1","command":"status","dry_run":false,"data":{"running":true,"enabled":false,"config":{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false,"toast_enabled":true,"toast_alpha":178}},"error":null}
 ```
 
 Errors carry a stable machine `code` — branch on `code`, not on the human `message`. Exit codes: `0` ok, `1` internal/persist, `2` usage, `3` tray-not-running, `4` validation, `5` IPC/protocol, `6` busy (Settings dialog open), `7` partial failure (config saved and applied, but the OS shortcut registration failed; `data.persisted`/`data.hotkey_registered` report exactly what happened, and no warning box is shown for CLI-driven changes).
