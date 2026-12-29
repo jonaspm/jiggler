@@ -116,6 +116,8 @@ fn status_success_writes_stdout_only() {
                 ("move_y".to_owned(), Json::from(2)),
                 ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
                 ("hotkey_disabled".to_owned(), Json::from(false)),
+                ("toast_enabled".to_owned(), Json::from(true)),
+                ("toast_alpha".to_owned(), Json::from(178)),
             ]),
         ),
     ]));
@@ -184,6 +186,8 @@ fn settings_set_dry_run_forwards_patch() {
                 ("move_y".to_owned(), Json::from(2)),
                 ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
                 ("hotkey_disabled".to_owned(), Json::from(false)),
+                ("toast_enabled".to_owned(), Json::from(true)),
+                ("toast_alpha".to_owned(), Json::from(178)),
             ]),
         ),
         (
@@ -327,6 +331,8 @@ fn human_status_line() {
                 ("move_x".to_owned(), Json::from(2)),
                 ("move_y".to_owned(), Json::from(2)),
                 ("hotkey".to_owned(), Json::from("Ctrl+Alt+J")),
+                ("toast_enabled".to_owned(), Json::from(true)),
+                ("toast_alpha".to_owned(), Json::from(178)),
             ]),
         ),
     ]));
@@ -336,7 +342,7 @@ fn human_status_line() {
     assert!(stderr.is_empty());
     assert_eq!(
         String::from_utf8(stdout).unwrap(),
-        "enabled=true interval_ms=1000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J\n"
+        "enabled=true interval_ms=1000 move_x=2 move_y=2 hotkey=Ctrl+Alt+J toast_enabled=true toast_alpha=178\n"
     );
     assert_eq!(
         command,
@@ -379,6 +385,48 @@ fn server_validation_error_maps_to_exit_4() {
     );
 }
 
+/// `--toast` / `--toast-alpha` reach the wire patch; out-of-range alpha is a
+/// server-side exit-4 `validation_error` naming `toast_alpha` (never exit 2).
+#[test]
+fn toast_settings_flags_and_server_validation() {
+    let ok_transport =
+        FakeTransport::ok(Json::obj(vec![("persisted".to_owned(), Json::from(true))]));
+    let command = parsed(&["settings", "set", "--no-toast", "--toast-alpha", "120"]);
+    let (code, _, stderr) = run(&command, &ok_transport, b"", None);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let patch = &ok_transport.recorded()[0].args["patch"];
+    assert_eq!(patch["toast_enabled"], Json::from(false));
+    assert_eq!(patch["toast_alpha"], Json::from(120));
+
+    let failing: Responder = Box::new(|request: &IpcRequest| {
+        Ok(IpcResponse::err(
+            request.id.clone(),
+            jiggler::ipc::IpcError::new(
+                "validation_error",
+                "Toast alpha must be between 20 and 255.",
+            )
+            .with_details(Json::obj(vec![(
+                "field".to_owned(),
+                Json::from("toast_alpha"),
+            )])),
+        ))
+    });
+    let transport = FakeTransport {
+        responder: failing,
+        requests: Mutex::new(Vec::new()),
+    };
+    let command = parsed(&["settings", "set", "--toast-alpha", "500"]);
+    let (code, stdout, stderr) = run(&command, &transport, b"", None);
+    assert_eq!(code, 4);
+    assert!(stdout.is_empty());
+    let value = envelope(&stderr);
+    assert_eq!(value["error"]["code"], Json::from("validation_error"));
+    assert_eq!(
+        value["error"]["details"]["field"],
+        Json::from("toast_alpha")
+    );
+}
+
 /// Partial failure (§6.3): exit 7, `ok:false`, populated `data` on stderr.
 #[test]
 fn partial_failure_exits_7_with_data() {
@@ -394,6 +442,8 @@ fn partial_failure_exits_7_with_data() {
                         ("move_y".to_owned(), Json::from(2)),
                         ("hotkey".to_owned(), Json::from("Ctrl+Alt+X")),
                         ("hotkey_disabled".to_owned(), Json::from(false)),
+                        ("toast_enabled".to_owned(), Json::from(true)),
+                        ("toast_alpha".to_owned(), Json::from(178)),
                     ]),
                 ),
                 (

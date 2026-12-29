@@ -26,6 +26,7 @@ pub(crate) mod pipe_server;
 pub mod platform;
 pub mod scheduler;
 pub(crate) mod settings;
+pub(crate) mod toast;
 pub(crate) mod tray;
 
 pub use app::run;

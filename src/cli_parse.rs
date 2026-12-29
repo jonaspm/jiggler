@@ -828,6 +828,8 @@ fn parse_settings_set(
     let mut source: Option<PatchSource> = None;
     let mut seen_hotkey = false;
     let mut seen_no_hotkey = false;
+    let mut seen_toast = false;
+    let mut seen_no_toast = false;
     while let Some(token) = cursor.next_raw() {
         let text = cursor.as_str(token)?;
         let (name, inline) = split_flag(text);
@@ -905,6 +907,39 @@ fn parse_settings_set(
                 seen_no_hotkey = true;
                 flags.hotkey = Some(Hotkey::Disabled);
             }
+            "--toast" | "--no-toast" => {
+                if inline.is_some() {
+                    return Err(cursor
+                        .error("usage_error", format!("Flag {name} does not take a value."))
+                        .with_details(Json::obj(vec![("token".to_owned(), Json::from(name))])));
+                }
+                if name == "--toast" {
+                    seen_toast = true;
+                    flags.toast_enabled = Some(true);
+                } else {
+                    seen_no_toast = true;
+                    flags.toast_enabled = Some(false);
+                }
+            }
+            "--toast-alpha" => {
+                let value = cursor.take_value(name, inline)?;
+                // Range validation stays server-side (`Config::validate`) so out-of-range
+                // values return exit 4 `validation_error`, not client exit 2.
+                match value.parse::<i32>() {
+                    Ok(n) => flags.toast_alpha = Some(n),
+                    Err(_) => {
+                        return Err(cursor
+                            .error(
+                                "usage_error",
+                                "--toast-alpha must be an integer.".to_owned(),
+                            )
+                            .with_details(Json::obj(vec![
+                                ("token".to_owned(), Json::from(value)),
+                                ("field".to_owned(), Json::from("toast_alpha")),
+                            ])));
+                    }
+                }
+            }
             "--settings-json" => {
                 let value = cursor.take_value(name, inline)?;
                 source = Some(PatchSource::Inline(value));
@@ -959,6 +994,14 @@ fn parse_settings_set(
         return Err(CliError::new(
             "usage_error",
             "Flags --hotkey and --no-hotkey are mutually exclusive.".to_owned(),
+            command.to_owned(),
+            output,
+        ));
+    }
+    if seen_toast && seen_no_toast {
+        return Err(CliError::new(
+            "usage_error",
+            "Flags --toast and --no-toast are mutually exclusive.".to_owned(),
             command.to_owned(),
             output,
         ));

@@ -253,6 +253,10 @@ pub struct SettingsPatch {
     pub move_y: Option<i32>,
     /// New shortcut when present.
     pub hotkey: Option<Hotkey>,
+    /// New toast notification toggle when present.
+    pub toast_enabled: Option<bool>,
+    /// New toast alpha (`20..=255`) when present.
+    pub toast_alpha: Option<i32>,
 }
 
 impl SettingsPatch {
@@ -262,6 +266,8 @@ impl SettingsPatch {
             && self.move_x.is_none()
             && self.move_y.is_none()
             && self.hotkey.is_none()
+            && self.toast_enabled.is_none()
+            && self.toast_alpha.is_none()
     }
 
     /// Merge `other` under `self`: fields present in `self` win.
@@ -279,6 +285,12 @@ impl SettingsPatch {
         if self.hotkey.is_none() {
             self.hotkey = other.hotkey;
         }
+        if self.toast_enabled.is_none() {
+            self.toast_enabled = other.toast_enabled;
+        }
+        if self.toast_alpha.is_none() {
+            self.toast_alpha = other.toast_alpha;
+        }
     }
 }
 
@@ -289,6 +301,8 @@ pub fn apply_patch(current: &Config, patch: &SettingsPatch) -> Config {
         move_x: patch.move_x.unwrap_or(current.move_x),
         move_y: patch.move_y.unwrap_or(current.move_y),
         hotkey: patch.hotkey.unwrap_or(current.hotkey),
+        toast_enabled: patch.toast_enabled.unwrap_or(current.toast_enabled),
+        toast_alpha: patch.toast_alpha.unwrap_or(current.toast_alpha),
     }
 }
 
@@ -307,10 +321,17 @@ pub fn changed_fields(current: &Config, merged: &Config) -> Vec<String> {
     if current.hotkey != merged.hotkey {
         fields.push("hotkey".to_owned());
     }
+    if current.toast_enabled != merged.toast_enabled {
+        fields.push("toast_enabled".to_owned());
+    }
+    if current.toast_alpha != merged.toast_alpha {
+        fields.push("toast_alpha".to_owned());
+    }
     fields
 }
 
 /// Canonical `config` object shared by status/settings/diagnostics (§5.1).
+/// Toast keys append after the original five keys to keep legacy byte order.
 pub fn config_json(config: &Config) -> Json {
     Json::obj(vec![
         ("interval_ms".to_owned(), Json::from(config.interval_ms)),
@@ -321,6 +342,8 @@ pub fn config_json(config: &Config) -> Json {
             "hotkey_disabled".to_owned(),
             Json::from(config.hotkey.is_disabled()),
         ),
+        ("toast_enabled".to_owned(), Json::from(config.toast_enabled)),
+        ("toast_alpha".to_owned(), Json::from(config.toast_alpha)),
     ])
 }
 
@@ -335,6 +358,8 @@ pub fn field_for_message(message: &str) -> Option<&'static str> {
         Some("move_y")
     } else if message.starts_with("Shortcut") || message.starts_with("That key") {
         Some("hotkey")
+    } else if message.starts_with("Toast alpha must") {
+        Some("toast_alpha")
     } else {
         None
     }
@@ -398,6 +423,21 @@ pub fn patch_from_json_value(value: &Json) -> Result<SettingsPatch, IpcError> {
                     }
                 }
             }
+            "toast_enabled" => {
+                let Some(enabled) = field_value.as_bool() else {
+                    return Err(patch_type_error(key, "a boolean"));
+                };
+                patch.toast_enabled = Some(enabled);
+            }
+            "toast_alpha" => {
+                let Some(number) = field_value.as_i64() else {
+                    return Err(patch_type_error(key, "an integer"));
+                };
+                let Ok(number) = i32::try_from(number) else {
+                    return Err(patch_type_error(key, "a 32-bit integer"));
+                };
+                patch.toast_alpha = Some(number);
+            }
             other => {
                 return Err(IpcError::new(
                     "validation_error",
@@ -433,6 +473,12 @@ pub fn patch_to_json_value(patch: &SettingsPatch) -> Json {
     }
     if let Some(hotkey) = patch.hotkey {
         object.insert("hotkey", Json::from(hotkey.format()));
+    }
+    if let Some(value) = patch.toast_enabled {
+        object.insert("toast_enabled", Json::from(value));
+    }
+    if let Some(value) = patch.toast_alpha {
+        object.insert("toast_alpha", Json::from(value));
     }
     object
 }
@@ -741,6 +787,9 @@ mod tests {
             (r#"{"move_x":1.5}"#, "move_x"),
             (r#"{"move_y":true}"#, "move_y"),
             (r#"{"hotkey":5}"#, "hotkey"),
+            (r#"{"toast_enabled":"true"}"#, "toast_enabled"),
+            (r#"{"toast_alpha":1.5}"#, "toast_alpha"),
+            (r#"{"toast_alpha":3000000000}"#, "toast_alpha"),
         ] {
             let value: Json = Json::parse(text).unwrap();
             let error = patch_from_json_value(&value).unwrap_err();
@@ -758,6 +807,52 @@ mod tests {
         assert_eq!(patch.move_x, Some(1));
         assert_eq!(patch.hotkey, Some(Hotkey::Disabled));
         assert!(!patch.is_empty());
+    }
+
+    /// Toast patch fields round-trip through JSON and merge/apply in config order.
+    #[test]
+    fn toast_patch_round_trip_and_application() {
+        let value: Json = Json::parse(r#"{"toast_enabled":false,"toast_alpha":90}"#).unwrap();
+        let patch = patch_from_json_value(&value).unwrap();
+        assert_eq!(patch.toast_enabled, Some(false));
+        assert_eq!(patch.toast_alpha, Some(90));
+        assert!(!patch.is_empty());
+        assert_eq!(
+            patch_to_json_value(&patch).encode(),
+            r#"{"toast_enabled":false,"toast_alpha":90}"#
+        );
+
+        let mut flags = SettingsPatch {
+            toast_alpha: Some(120),
+            ..SettingsPatch::default()
+        };
+        flags.merge_over(&patch);
+        assert_eq!(flags.toast_alpha, Some(120), "flags win over JSON patch");
+        assert_eq!(
+            flags.toast_enabled,
+            Some(false),
+            "absent flag filled from JSON"
+        );
+
+        let base = Config::default();
+        let merged = apply_patch(&base, &patch);
+        assert!(!merged.toast_enabled);
+        assert_eq!(merged.toast_alpha, 90);
+        assert_eq!(
+            changed_fields(&base, &merged),
+            vec!["toast_enabled".to_owned(), "toast_alpha".to_owned()]
+        );
+        assert_eq!(changed_fields(&merged, &merged), Vec::<String>::new());
+    }
+
+    /// `config_json` appends toast fields after `hotkey_disabled` in exact byte order.
+    #[test]
+    fn config_json_appends_toast_keys() {
+        let encoded = config_json(&Config::default()).encode();
+        assert_eq!(
+            encoded,
+            r#"{"interval_ms":1000,"move_x":2,"move_y":2,"hotkey":"Ctrl+Alt+J","hotkey_disabled":false,"toast_enabled":true,"toast_alpha":178}"#
+        );
     }
 
     /// Invalid hotkey text is a validation error naming the field.
@@ -1046,6 +1141,37 @@ mod tests {
             field_for_message("Horizontal and vertical movement cannot both be zero."),
             None
         );
+        assert_eq!(
+            field_for_message("Toast alpha must be between 20 and 255."),
+            Some("toast_alpha")
+        );
+        let err = validation_error("Toast alpha must be between 20 and 255.".to_owned());
+        assert_eq!(err.details["field"], Json::from("toast_alpha"));
+    }
+
+    /// Out-of-range toast alpha in a patch fails server-side validation with field details.
+    #[test]
+    fn execute_rejects_out_of_range_toast_alpha() {
+        let seams = FakeSeams::default();
+        for alpha in [19, 256] {
+            let patch = SettingsPatch {
+                toast_alpha: Some(alpha),
+                ..SettingsPatch::default()
+            };
+            let (error, partial) = *execute_settings_set(
+                Config::default(),
+                &patch,
+                false,
+                &seams,
+                &seams,
+                Path::new("config.toml"),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "validation_error");
+            assert_eq!(error.details["field"], Json::from("toast_alpha"));
+            assert!(partial.is_none());
+        }
+        assert!(seams.saves.lock().unwrap().is_empty());
     }
 
     /// Log tail keeps only the newest N bounded lines.

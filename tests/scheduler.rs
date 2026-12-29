@@ -12,6 +12,7 @@ fn scheduler() -> (JiggleScheduler, Instant) {
             move_x: 2,
             move_y: 3,
             hotkey: Hotkey::default(),
+            ..Config::default()
         }),
         now,
     )
@@ -99,6 +100,7 @@ fn reconfigures_interval_for_next_run() {
         move_x: 5,
         move_y: 0,
         hotkey: Hotkey::default(),
+        ..Config::default()
     });
     assert_eq!(scheduler.start(now), Some(Pulse { dx: 5, dy: 0 }));
     assert_eq!(

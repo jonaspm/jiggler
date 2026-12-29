@@ -260,6 +260,11 @@ impl App {
         } else {
             "Jiggling turned OFF"
         });
+        // Toast preview from Settings runs separately via `toast::show_preview`;
+        // real transitions honor `toast_enabled` and the configured alpha.
+        if self.config.toast_enabled {
+            crate::toast::show(target, u8::try_from(self.config.toast_alpha).unwrap_or(178));
+        }
         true
     }
 
@@ -372,9 +377,11 @@ impl App {
 
     /// Remove the tray icon NOW (drop runs NIM_DELETE against the still-
     /// alive hidden HWND). Called by msg_loop cleanup before DestroyWindow;
-    /// `refresh_tray` afterwards is a no-op (field is None).
+    /// `refresh_tray` afterwards is a no-op (field is None). Also closes any
+    /// open toast window.
     pub(crate) fn remove_tray(&mut self) {
         drop(self.tray.take());
+        crate::toast::close();
     }
 
     /// Refresh icon, tooltip, and menu label; failures are logged rather than hidden.

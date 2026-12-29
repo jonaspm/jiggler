@@ -13,6 +13,8 @@ fn defaults_match_approved_values() {
     assert_eq!(config.move_y, 2);
     assert_eq!(config.hotkey, Hotkey::default());
     assert_eq!(config.hotkey.format(), "Ctrl+Alt+J");
+    assert!(config.toast_enabled);
+    assert_eq!(config.toast_alpha, 178);
     assert!(config.validate().is_ok());
 }
 
@@ -25,18 +27,21 @@ fn accepts_inclusive_boundaries() {
             move_x: 0,
             move_y: 100,
             hotkey: Hotkey::default(),
+            ..Config::default()
         },
         Config {
             interval_ms: 300_000,
             move_x: 100,
             move_y: 0,
             hotkey: Hotkey::default(),
+            ..Config::default()
         },
         Config {
             interval_ms: 1_000,
             move_x: 0,
             move_y: 0,
             hotkey: Hotkey::default(),
+            ..Config::default()
         },
     ] {
         assert_eq!(
@@ -55,6 +60,7 @@ fn rejects_out_of_range_intervals() {
             move_x: 2,
             move_y: 2,
             hotkey: Hotkey::default(),
+            ..Config::default()
         }
         .validate()
         .unwrap_err();
@@ -72,6 +78,7 @@ fn rejects_invalid_axis_magnitudes() {
             move_x,
             move_y,
             hotkey: Hotkey::default(),
+            ..Config::default()
         }
         .validate()
         .is_err());
@@ -105,6 +112,7 @@ fn loads_valid_config_without_rewriting() {
             move_x: 3,
             move_y: 4,
             hotkey: Hotkey::default(),
+            ..Config::default()
         }
     );
     assert!(loaded.warning.is_none());
@@ -163,6 +171,7 @@ fn save_creates_and_replaces_config() {
         move_x: 1,
         move_y: 7,
         hotkey: Hotkey::default(),
+        ..Config::default()
     };
     first.save_to(&path).unwrap();
     assert_eq!(jiggler::config::load_from(&path).config, first);
@@ -172,10 +181,11 @@ fn save_creates_and_replaces_config() {
         move_x: 8,
         move_y: 1,
         hotkey: Hotkey::default(),
+        ..Config::default()
     };
     second.save_to(&path).unwrap();
     assert_eq!(jiggler::config::load_from(&path).config, second);
-    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 4);
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 6);
 }
 
 /// Invalid values never reach disk, even if a caller bypasses UI validation.
@@ -188,6 +198,7 @@ fn save_rejects_invalid_config() {
         move_x: 2,
         move_y: 2,
         hotkey: Hotkey::default(),
+        ..Config::default()
     };
     assert!(invalid.save_to(&path).is_err());
     assert!(!path.exists());
@@ -243,6 +254,7 @@ fn concurrent_saves_leave_valid_config_without_temp_files() {
             move_x: index as i32 + 1,
             move_y: 8 - index as i32,
             hotkey: Hotkey::default(),
+            ..Config::default()
         })
         .collect();
 
@@ -400,6 +412,7 @@ fn save_rejects_invalid_hotkey() {
             modifiers: 2,
             key: 0x2C,
         },
+        ..Config::default()
     };
 
     assert!(invalid.save_to(&path).is_err());
@@ -457,5 +470,147 @@ fn unknown_key_is_corrupt_and_preserved() {
     assert_eq!(loaded.config, Config::default());
     let warning = loaded.warning.as_deref().unwrap();
     assert!(warning.contains("extra_key"), "warning: {warning}");
+    assert_eq!(fs::read(&path).unwrap(), source);
+}
+
+/// Pre-toast four-key files load toast defaults silently and stay byte-identical.
+#[test]
+fn legacy_four_key_config_loads_toast_defaults_without_warning() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"interval_ms = 750\nmove_x = 3\nmove_y = 4\nhotkey = \"Ctrl+Alt+K\"\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+    assert!(loaded.warning.is_none(), "warning: {:?}", loaded.warning);
+    assert!(loaded.config.toast_enabled);
+    assert_eq!(loaded.config.toast_alpha, 178);
+    assert_eq!(
+        loaded.config,
+        Config {
+            interval_ms: 750,
+            move_x: 3,
+            move_y: 4,
+            hotkey: Hotkey::parse("Ctrl+Alt+K").unwrap(),
+            ..Config::default()
+        }
+    );
+    assert_eq!(fs::read(&path).unwrap(), source);
+}
+
+/// Non-default toast settings round trip and serialize after `hotkey` in exact order.
+#[test]
+fn toast_settings_round_trip_and_line_order() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let config = Config {
+        toast_enabled: false,
+        toast_alpha: 90,
+        ..Config::default()
+    };
+
+    config.save_to(&path).unwrap();
+    let loaded = jiggler::config::load_from(&path);
+    assert_eq!(loaded.warning, None);
+    assert_eq!(loaded.config, config);
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        text,
+        "interval_ms = 1000\nmove_x = 2\nmove_y = 2\nhotkey = \"Ctrl+Alt+J\"\ntoast_enabled = false\ntoast_alpha = 90\n"
+    );
+    assert!(text.ends_with("toast_enabled = false\ntoast_alpha = 90\n"));
+}
+
+/// Toast alpha is inclusive 20..=255; out-of-range values warn and keep file bytes.
+#[test]
+fn toast_alpha_bounds_and_corrupt_fallback() {
+    for alpha in [20, 255] {
+        assert!(Config {
+            toast_alpha: alpha,
+            ..Config::default()
+        }
+        .validate()
+        .is_ok());
+    }
+
+    for alpha in [19, 256, -5] {
+        let error = Config {
+            toast_alpha: alpha,
+            ..Config::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(error, "Toast alpha must be between 20 and 255.");
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(CONFIG_FILE_NAME);
+        let source = format!("toast_alpha = {alpha}\n");
+        fs::write(&path, &source).unwrap();
+        let loaded = jiggler::config::load_from(&path);
+        assert_eq!(loaded.config, Config::default());
+        let warning = loaded.warning.as_deref().unwrap();
+        assert!(
+            warning.contains("Toast alpha must be between 20 and 255."),
+            "unexpected warning: {warning}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+/// Bare booleans only for `toast_enabled`; strings, ints, and junk are corrupt.
+#[test]
+fn invalid_toast_enabled_values_are_preserved_and_warned() {
+    for value in ["\"true\"", "1", "yes"] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(CONFIG_FILE_NAME);
+        let source = format!("toast_enabled = {value}\n");
+        fs::write(&path, &source).unwrap();
+
+        let loaded = jiggler::config::load_from(&path);
+        assert_eq!(loaded.config, Config::default());
+        let warning = loaded.warning.as_deref().unwrap();
+        assert!(warning.contains("toast_enabled"), "warning: {warning}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+/// Duplicate toast keys are rejected like any other duplicate key.
+#[test]
+fn duplicate_toast_keys_are_corrupt_and_preserved() {
+    for (source, key) in [
+        (
+            &b"toast_alpha = 178\ntoast_alpha = 90\n"[..],
+            "duplicate key \"toast_alpha\"",
+        ),
+        (
+            b"toast_enabled = true\ntoast_enabled = false\n",
+            "duplicate key \"toast_enabled\"",
+        ),
+    ] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(CONFIG_FILE_NAME);
+        fs::write(&path, source).unwrap();
+
+        let loaded = jiggler::config::load_from(&path);
+        assert_eq!(loaded.config, Config::default());
+        let warning = loaded.warning.as_deref().unwrap();
+        assert!(warning.contains(key), "warning: {warning}");
+        assert_eq!(fs::read(&path).unwrap(), source);
+    }
+}
+
+/// Toast values support trailing comments and TOML integer spellings.
+#[test]
+fn toast_values_accept_trailing_comments() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(CONFIG_FILE_NAME);
+    let source = b"toast_enabled = false # off\ntoast_alpha = +9_0 # alpha\n";
+    fs::write(&path, source).unwrap();
+
+    let loaded = jiggler::config::load_from(&path);
+    assert_eq!(loaded.warning, None);
+    assert!(!loaded.config.toast_enabled);
+    assert_eq!(loaded.config.toast_alpha, 90);
     assert_eq!(fs::read(&path).unwrap(), source);
 }

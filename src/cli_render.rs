@@ -147,14 +147,17 @@ fn render_human(envelope: &CliEnvelope) -> String {
             Some(Json::Int(n)) => n.to_string(),
             Some(Json::Float(n)) => n.to_string(),
             Some(Json::Str(s)) => s.clone(),
+            Some(Json::Bool(b)) => b.to_string(),
             _ => String::new(),
         };
         format!(
-            "interval_ms={} move_x={} move_y={} hotkey={}",
+            "interval_ms={} move_x={} move_y={} hotkey={} toast_enabled={} toast_alpha={}",
             get("interval_ms"),
             get("move_x"),
             get("move_y"),
-            get("hotkey")
+            get("hotkey"),
+            get("toast_enabled"),
+            get("toast_alpha")
         )
     };
     match envelope.command.as_str() {
